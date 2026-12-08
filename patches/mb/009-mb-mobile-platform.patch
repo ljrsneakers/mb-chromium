@@ -1,0 +1,66 @@
+diff --git a/third_party/blink/common/user_agent/user_agent_metadata.cc b/third_party/blink/common/user_agent/user_agent_metadata.cc
+index ec7521b..3bb3088 100644
+--- a/third_party/blink/common/user_agent/user_agent_metadata.cc
++++ b/third_party/blink/common/user_agent/user_agent_metadata.cc
+@@ -368,6 +368,11 @@ std::string GetPlatformVersion(const std::string& platform) {
+     return kLinuxVersions[seed % std::size(kLinuxVersions)];
+   } else if (platform == "macos") {
+     return kMacOSVersions[seed % std::size(kMacOSVersions)];
++  } else if (platform == "android") {
++    // mb: the manager normally passes --fingerprint-platform-version.
++    return "14.0.0";
++  } else if (platform == "ios") {
++    return "17.5.0";
+   }
+ 
+   return "";
+@@ -439,6 +444,16 @@ void UpdateUserAgentMetadataFingerprint(blink::UserAgentMetadata* metadata) {
+       metadata->platform = kMacOSPlatform;
+       metadata->platform_version = GetPlatformVersion("macos");
+       metadata->architecture = kArmArchitecture;
++    } else if (platform_value == "android" || platform_value == "ios") {
++      // mb: mobile profiles. The device model comes from the manager's
++      // DevTools user-agent override (pages and workers) and is kept as is.
++      metadata->platform = platform_value == "ios" ? "iOS" : "Android";
++      metadata->platform_version = GetPlatformVersion(platform_value);
++      metadata->architecture = "";
++      metadata->bitness = "";
++      metadata->wow64 = false;
++      metadata->mobile = true;
++      metadata->form_factors = {"Mobile"};
+     }
+   }
+ }
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 7110892..07a3485 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -37,6 +37,12 @@ if (command_line->HasSwitch(switches::kFingerprintPlatform)) {
+     return "Linux x86_64";
+   } else if (custom_platform == "macos") {
+     return "MacIntel";
++  } else if (custom_platform == "android") {
++    // mb: mobile profiles. Same values as real Chrome on those systems, so
++    // windows and workers agree with the User-Agent.
++    return "Linux armv81";
++  } else if (custom_platform == "ios") {
++    return "iPhone";
+   }
+ }
+ #if BUILDFLAG(IS_ANDROID)
+diff --git a/third_party/blink/renderer/core/frame/navigator.cc b/third_party/blink/renderer/core/frame/navigator.cc
+index 57816a8..b5de8a3 100644
+--- a/third_party/blink/renderer/core/frame/navigator.cc
++++ b/third_party/blink/renderer/core/frame/navigator.cc
+@@ -70,6 +70,11 @@ String Navigator::platform() const {
+       return "Linux x86_64";
+     } else if (custom_platform == "macos") {
+       return "MacIntel";
++    } else if (custom_platform == "android") {
++      // mb: mobile profiles (see navigator_base.cc).
++      return "Linux armv81";
++    } else if (custom_platform == "ios") {
++      return "iPhone";
+     }
+   }
+ 
