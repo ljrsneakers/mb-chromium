@@ -1,8 +1,16 @@
 diff --git a/third_party/blink/common/user_agent/user_agent_metadata.cc b/third_party/blink/common/user_agent/user_agent_metadata.cc
-index ec7521b..3bb3088 100644
+index ec7521b..a129d5e 100644
 --- a/third_party/blink/common/user_agent/user_agent_metadata.cc
 +++ b/third_party/blink/common/user_agent/user_agent_metadata.cc
-@@ -368,6 +368,11 @@ std::string GetPlatformVersion(const std::string& platform) {
+@@ -12,6 +12,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "components/ungoogled/fingerprint_data.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "components/ungoogled/ungoogled_switches.h"
+ #include "net/http/structured_headers.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -368,6 +369,11 @@ std::string GetPlatformVersion(const std::string& platform) {
      return kLinuxVersions[seed % std::size(kLinuxVersions)];
    } else if (platform == "macos") {
      return kMacOSVersions[seed % std::size(kMacOSVersions)];
@@ -14,13 +22,14 @@ index ec7521b..3bb3088 100644
    }
  
    return "";
-@@ -439,6 +444,16 @@ void UpdateUserAgentMetadataFingerprint(blink::UserAgentMetadata* metadata) {
+@@ -439,6 +445,21 @@ void UpdateUserAgentMetadataFingerprint(blink::UserAgentMetadata* metadata) {
        metadata->platform = kMacOSPlatform;
        metadata->platform_version = GetPlatformVersion("macos");
        metadata->architecture = kArmArchitecture;
 +    } else if (platform_value == "android" || platform_value == "ios") {
-+      // mb: mobile profiles. The device model comes from the manager's
-+      // DevTools user-agent override (pages and workers) and is kept as is.
++      // mb: mobile profiles. --mb-ua-model gives the device model, so even
++      // requests sent before the manager's DevTools override is attached
++      // (the first navigation of a new tab) carry the same client hints.
 +      metadata->platform = platform_value == "ios" ? "iOS" : "Android";
 +      metadata->platform_version = GetPlatformVersion(platform_value);
 +      metadata->architecture = "";
@@ -28,6 +37,10 @@ index ec7521b..3bb3088 100644
 +      metadata->wow64 = false;
 +      metadata->mobile = true;
 +      metadata->form_factors = {"Mobile"};
++      if (command_line->HasSwitch(mb_switches::kUaModel)) {
++        metadata->model =
++            command_line->GetSwitchValueASCII(mb_switches::kUaModel);
++      }
      }
    }
  }

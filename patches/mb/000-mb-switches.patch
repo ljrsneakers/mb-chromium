@@ -1,9 +1,9 @@
 diff --git a/components/ungoogled/mb_switches.h b/components/ungoogled/mb_switches.h
 new file mode 100644
-index 0000000..8c3ab05
+index 0000000..aeb7210
 --- /dev/null
 +++ b/components/ungoogled/mb_switches.h
-@@ -0,0 +1,151 @@
+@@ -0,0 +1,155 @@
 +// Copyright 2026 The mb-chromium Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -54,6 +54,10 @@ index 0000000..8c3ab05
 +// sockets then send everything through a UDP ASSOCIATE relay; if the
 +// association fails the socket is closed instead of falling back to direct.
 +inline constexpr char kUdpRelay[] = "mb-udp-relay";
++
++// Device model for the UA client hints of mobile profiles
++// (--fingerprint-platform=android|ios), e.g. "Pixel 8". Plain ASCII.
++inline constexpr char kUaModel[] = "mb-ua-model";
 +
 +inline bool Has(const char* name) {
 +  return base::CommandLine::ForCurrentProcess()->HasSwitch(name);
