@@ -1,0 +1,39 @@
+diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socket_manager.cc
+index ffc2c2c..3d73130 100644
+--- a/services/network/p2p/socket_manager.cc
++++ b/services/network/p2p/socket_manager.cc
+@@ -13,6 +13,8 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
++#include "components/ungoogled/mb_fake_dns.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "net/base/address_family.h"
+ #include "net/base/address_list.h"
+ #include "net/base/net_errors.h"
+@@ -380,6 +382,25 @@ void P2PSocketManager::GetHostAddress(
+     std::optional<net::AddressFamily> address_family,
+     bool enable_mdns,
+     mojom::P2PSocketManager::GetHostAddressCallback callback) {
++  // mb: under the UDP relay, STUN/TURN server names are resolved by the relay
++  // through the proxy. WebRTC gets a placeholder (see mb_fake_dns.h); the
++  // local resolver is never asked. mDNS (.local) and IP literals keep the
++  // normal path.
++  net::IPAddress literal;
++  const std::string fqdn =
++      host_name.empty() || host_name.back() == '.' ? host_name : host_name + '.';
++  if (mb_switches::Has(mb_switches::kUdpRelay) && !HasLocalTld(fqdn) &&
++      !literal.AssignFromIPLiteral(host_name)) {
++    net::IPAddressList addresses;
++    if (address_family != net::ADDRESS_FAMILY_IPV6) {
++      if (std::optional<net::IPAddress> placeholder =
++              mb_fake_dns::Assign(host_name)) {
++        addresses.push_back(*placeholder);
++      }
++    }
++    std::move(callback).Run(addresses);
++    return;
++  }
+   auto request = std::make_unique<DnsRequest>(
+       url_request_context_->host_resolver(), enable_mdns);
+   DnsRequest* request_ptr = request.get();

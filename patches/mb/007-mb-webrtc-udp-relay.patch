@@ -1,8 +1,141 @@
+diff --git a/components/ungoogled/mb_fake_dns.h b/components/ungoogled/mb_fake_dns.h
+new file mode 100644
+index 0000000..70f3a4f
+--- /dev/null
++++ b/components/ungoogled/mb_fake_dns.h
+@@ -0,0 +1,127 @@
++// Copyright 2026 The mb-chromium Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// STUN/TURN server names under --mb-udp-relay.
++//
++// With the UDP relay the browser must never resolve server names itself (the
++// host resolver is pinned to ~NOTFOUND and a local lookup would leak through
++// the local DNS anyway). Instead P2PSocketManager::GetHostAddress hands WebRTC
++// a placeholder from 198.18.0.0/16 (benchmarking range, never a real server)
++// and remembers the name. When a relayed UDP socket sends to a placeholder the
++// SOCKS5 header carries the name (ATYP 3); the relay resolves it through the
++// proxy, and replies naming the server are mapped back to the placeholder so
++// WebRTC sees the address it sent to.
++//
++// Header-only like mb_switches.h. Everything lives in the network service
++// process, so a process-wide registry is enough.
++
++#ifndef COMPONENTS_UNGOOGLED_MB_FAKE_DNS_H_
++#define COMPONENTS_UNGOOGLED_MB_FAKE_DNS_H_
++
++#include <cstdint>
++#include <map>
++#include <optional>
++#include <string>
++
++#include "base/no_destructor.h"
++#include "base/strings/string_util.h"
++#include "base/synchronization/lock.h"
++#include "net/base/ip_address.h"
++
++namespace mb_fake_dns {
++
++inline constexpr uint32_t kMaxNames = 65534;
++
++struct Registry {
++  base::Lock lock;
++  std::map<std::string, uint32_t> by_name;
++  std::map<uint32_t, std::string> by_index;
++};
++
++inline Registry& GetRegistry() {
++  static base::NoDestructor<Registry> registry;
++  return *registry;
++}
++
++inline net::IPAddress AddressForIndex(uint32_t i) {
++  return net::IPAddress(198, 18, static_cast<uint8_t>((i >> 8) & 0xff),
++                        static_cast<uint8_t>(i & 0xff));
++}
++
++// Lowercase, no trailing dot, 1..253 chars of [a-z0-9.-_]. Empty = not a name
++// we will put into a SOCKS5 header.
++inline std::string Normalize(const std::string& host) {
++  std::string name = base::ToLowerASCII(host);
++  while (!name.empty() && name.back() == '.') {
++    name.pop_back();
++  }
++  if (name.empty() || name.size() > 253 || name.front() == '.') {
++    return std::string();
++  }
++  for (char c : name) {
++    if (!base::IsAsciiAlphaNumeric(c) && c != '.' && c != '-' && c != '_') {
++      return std::string();
++    }
++  }
++  return name;
++}
++
++// Placeholder for `host`; the same name always gets the same address.
++inline std::optional<net::IPAddress> Assign(const std::string& host) {
++  const std::string name = Normalize(host);
++  if (name.empty()) {
++    return std::nullopt;
++  }
++  Registry& r = GetRegistry();
++  base::AutoLock hold(r.lock);
++  auto it = r.by_name.find(name);
++  if (it != r.by_name.end()) {
++    return AddressForIndex(it->second);
++  }
++  const uint32_t i = static_cast<uint32_t>(r.by_name.size()) + 1;
++  if (i > kMaxNames) {
++    return std::nullopt;
++  }
++  r.by_name.emplace(name, i);
++  r.by_index.emplace(i, name);
++  return AddressForIndex(i);
++}
++
++// Name behind a placeholder, or nullopt for any other address.
++inline std::optional<std::string> NameFor(const net::IPAddress& address) {
++  if (!address.IsIPv4()) {
++    return std::nullopt;
++  }
++  const auto b = address.bytes();
++  if (b[0] != 198 || b[1] != 18) {
++    return std::nullopt;
++  }
++  const uint32_t i = (static_cast<uint32_t>(b[2]) << 8) | b[3];
++  Registry& r = GetRegistry();
++  base::AutoLock hold(r.lock);
++  auto it = r.by_index.find(i);
++  if (it == r.by_index.end()) {
++    return std::nullopt;
++  }
++  return it->second;
++}
++
++// Placeholder previously assigned to `host`, or nullopt (never assigns).
++inline std::optional<net::IPAddress> AddressFor(const std::string& host) {
++  const std::string name = Normalize(host);
++  if (name.empty()) {
++    return std::nullopt;
++  }
++  Registry& r = GetRegistry();
++  base::AutoLock hold(r.lock);
++  auto it = r.by_name.find(name);
++  if (it == r.by_name.end()) {
++    return std::nullopt;
++  }
++  return AddressForIndex(it->second);
++}
++
++}  // namespace mb_fake_dns
++
++#endif  // COMPONENTS_UNGOOGLED_MB_FAKE_DNS_H_
 diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_udp.cc
-index cf470a0..42dc1df 100644
+index cf470a0..76265f0 100644
 --- a/services/network/p2p/socket_udp.cc
 +++ b/services/network/p2p/socket_udp.cc
-@@ -10,10 +10,12 @@
+@@ -10,10 +10,13 @@
  #include "base/memory/ptr_util.h"
  #include "base/metrics/histogram_functions.h"
  #include "base/metrics/histogram_macros.h"
@@ -11,11 +144,12 @@ index cf470a0..42dc1df 100644
  #include "base/time/time.h"
  #include "base/trace_event/trace_event.h"
  #include "build/build_config.h"
++#include "components/ungoogled/mb_fake_dns.h"
 +#include "components/ungoogled/mb_switches.h"
  #include "net/base/backoff_entry.h"
  #include "net/base/io_buffer.h"
  #include "net/base/net_errors.h"
-@@ -166,6 +168,67 @@ SetTosArguments GetSetTosEnumForLogging(net::DiffServCodePoint dscp,
+@@ -166,6 +169,89 @@ SetTosArguments GetSetTosEnumForLogging(net::DiffServCodePoint dscp,
    return SetTosArguments::OTHER;
  }
  
@@ -43,12 +177,20 @@ index cf470a0..42dc1df 100644
 +}
 +
 +// mb: SOCKS5 UDP request header for `to`: RSV(2) FRAG(1) ATYP(1) ADDR PORT.
++// A placeholder from mb_fake_dns goes out as the server name (ATYP 3) so the
++// relay resolves it through the proxy.
 +std::vector<uint8_t> MbSocksUdpHeader(const net::IPEndPoint& to) {
 +  std::vector<uint8_t> header = {0, 0, 0};
 +  const net::IPAddress& address = to.address();
-+  header.push_back(address.IsIPv4() ? 0x01 : 0x04);
-+  const auto bytes = address.bytes();
-+  header.insert(header.end(), bytes.begin(), bytes.end());
++  if (const std::optional<std::string> name = mb_fake_dns::NameFor(address)) {
++    header.push_back(0x03);
++    header.push_back(static_cast<uint8_t>(name->size()));
++    header.insert(header.end(), name->begin(), name->end());
++  } else {
++    header.push_back(address.IsIPv4() ? 0x01 : 0x04);
++    const auto bytes = address.bytes();
++    header.insert(header.end(), bytes.begin(), bytes.end());
++  }
 +  header.push_back(static_cast<uint8_t>(to.port() >> 8));
 +  header.push_back(static_cast<uint8_t>(to.port() & 0xff));
 +  return header;
@@ -66,6 +208,8 @@ index cf470a0..42dc1df 100644
 +    address_size = 4;
 +  } else if (data[3] == 0x04) {
 +    address_size = 16;
++  } else if (data[3] == 0x03 && data.size() > 4 && data[4] != 0) {
++    address_size = 1 + static_cast<size_t>(data[4]);   // LEN + name
 +  } else {
 +    return 0;
 +  }
@@ -73,7 +217,19 @@ index cf470a0..42dc1df 100644
 +  if (data.size() < header_size) {
 +    return 0;
 +  }
-+  const net::IPAddress address(data.subspan(4u, address_size));
++  net::IPAddress address;
++  if (data[3] == 0x03) {
++    // A server we only know by name: hand WebRTC the placeholder it sent to.
++    const auto name_bytes = data.subspan(5u, address_size - 1);
++    const std::optional<net::IPAddress> placeholder =
++        mb_fake_dns::AddressFor(std::string(name_bytes.begin(), name_bytes.end()));
++    if (!placeholder) {
++      return 0;
++    }
++    address = *placeholder;
++  } else {
++    address = net::IPAddress(data.subspan(4u, address_size));
++  }
 +  const uint16_t port = static_cast<uint16_t>(
 +      (data[4 + address_size] << 8) | data[4 + address_size + 1]);
 +  *from = net::IPEndPoint(address, port);
@@ -83,7 +239,7 @@ index cf470a0..42dc1df 100644
  }  // namespace
  
  namespace network {
-@@ -272,6 +335,31 @@ void P2PSocketUdp::Init(
+@@ -272,6 +358,31 @@ void P2PSocketUdp::Init(
      return;
    }
  
@@ -115,7 +271,7 @@ index cf470a0..42dc1df 100644
    // Setting recv socket buffer size.
    if (socket_->SetReceiveBufferSize(kUdpRecvSocketBufferSize) != net::OK) {
      LOG(WARNING) << "Failed to set socket receive buffer size to "
-@@ -285,7 +373,8 @@ void P2PSocketUdp::Init(
+@@ -285,7 +396,8 @@ void P2PSocketUdp::Init(
    }
  
    net::IPEndPoint address;
@@ -125,7 +281,7 @@ index cf470a0..42dc1df 100644
    if (result < 0) {
      LOG(ERROR) << "P2PSocketUdp::Init(): unable to get local address: "
                 << result;
-@@ -362,6 +451,20 @@ bool P2PSocketUdp::HandleReadResult(int result) {
+@@ -362,6 +474,20 @@ bool P2PSocketUdp::HandleReadResult(int result) {
    if (result > 0) {
      auto data = recv_buffer_->first(static_cast<size_t>(result));
  
@@ -146,7 +302,7 @@ index cf470a0..42dc1df 100644
      if (!connected_peers_.contains(recv_address_)) {
        P2PSocket::StunMessageType type;
        bool stun = GetStunPacketType(data, &type);
-@@ -475,16 +578,30 @@ bool P2PSocketUdp::DoSendToSocket(const P2PPendingPacket& packet,
+@@ -475,16 +601,30 @@ bool P2PSocketUdp::DoSendToSocket(const P2PPendingPacket& packet,
        &P2PSocketUdp::OnSend, base::Unretained(this), packet.id,
        packet.packet_options.packet_id, send_time_ms);
  
