@@ -1,0 +1,98 @@
+diff --git a/third_party/blink/renderer/platform/fonts/font_cache.cc b/third_party/blink/renderer/platform/fonts/font_cache.cc
+index dea8c20..85d502c 100644
+--- a/third_party/blink/renderer/platform/fonts/font_cache.cc
++++ b/third_party/blink/renderer/platform/fonts/font_cache.cc
+@@ -45,6 +45,7 @@
+ #include "base/timer/elapsed_timer.h"
+ #include "base/trace_event/process_memory_dump.h"
+ #include "base/trace_event/trace_event.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "components/ungoogled/ungoogled_switches.h"
+ #include "build/build_config.h"
+ #include "skia/ext/font_utils.h"
+@@ -242,6 +243,52 @@ static bool IsBasicFont(const std::string& font_family) {
+   return basic_fonts.count(font_family) > 0;
+ }
+ 
++// mb: >0 while FallbackFontForCharacter() runs on this thread.
++constinit thread_local int g_mb_system_fallback_depth = 0;
++
++// mb: lower-case, drop spaces/'-'/'_' so "Arial-BoldMT" ~ "arialboldmt".
++static std::string MbFontKey(const std::string& name) {
++  std::string key;
++  key.reserve(name.size());
++  for (char c : name) {
++    if (c == ' ' || c == '-' || c == '_' || c == '"' || c == '\'') {
++      continue;
++    }
++    key.push_back((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
++  }
++  return key;
++}
++
++// mb: decides visibility when --mb-fonts is given. Families must be listed;
++// local() unique names ("Arial Bold", "Arial-BoldMT") are allowed when they
++// start with a listed family.
++static bool MbFontAllowed(const std::string& family, bool unique_name) {
++  static const std::vector<std::string>* const allowed = [] {
++    auto* keys = new std::vector<std::string>();
++    for (const auto& row : mb_switches::Table(mb_switches::kFonts)) {
++      if (!row.empty() && !row[0].empty()) {
++        keys->push_back(MbFontKey(row[0]));
++      }
++    }
++    return keys;
++  }();
++  static const std::set<std::string> generic = {
++      "serif",   "sansserif", "monospace",     "cursive",
++      "fantasy", "systemui",  "math",          "webkitstandard",
++      "webkitbody", "uiserif", "uisansserif", "uimonospace", "uirounded"};
++  const std::string key = MbFontKey(family);
++  if (key.empty() || generic.count(key)) {
++    return true;
++  }
++  for (const std::string& a : *allowed) {
++    if (key == a || (unique_name && key.size() > a.size() &&
++                     key.compare(0, a.size(), a) == 0)) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ 
+ const FontPlatformData* FontCache::GetFontPlatformData(
+     const FontDescription& font_description,
+@@ -262,6 +309,19 @@ const FontPlatformData* FontCache::GetFontPlatformData(
+ #endif
+ 
+   const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  // mb: an explicit font list replaces the seed-based random hiding below.
++  if (command_line->HasSwitch(mb_switches::kFonts) &&
++      creation_params.CreationType() == kCreateFontByFamily &&
++      alternate_font_name != AlternateFontName::kLastResort) {
++    if (g_mb_system_fallback_depth == 0 &&
++        !MbFontAllowed(
++            creation_params.Family().Utf8(),
++            alternate_font_name == AlternateFontName::kLocalUniqueFace)) {
++      return nullptr;
++    }
++    return font_platform_data_cache_.GetOrCreateFontPlatformData(
++        this, font_description, creation_params, alternate_font_name);
++  }
+   // 字体指纹处理逻辑 - 不应用于最后手段字体
+   if (command_line->HasSwitch(switches::kFingerprint) &&
+       (!command_line->HasSwitch(switches::kDisableSpoofing) ||
+@@ -407,8 +467,12 @@ const SimpleFontData* FontCache::FallbackFontForCharacter(
+       Character::IsNonCharacter(lookup_char))
+     return nullptr;
+   base::ElapsedTimer timer;
++  // mb: per-character system fallback (e.g. CJK -> Microsoft YaHei) must keep
++  // working even when the fallback family is not on the --mb-fonts list.
++  ++g_mb_system_fallback_depth;
+   const SimpleFontData* result = PlatformFallbackFontForCharacter(
+       description, lookup_char, font_data_to_substitute, fallback_priority);
++  --g_mb_system_fallback_depth;
+   FontPerformance::AddSystemFallbackFontTime(timer.Elapsed());
+   return result;
+ }

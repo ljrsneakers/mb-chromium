@@ -1,0 +1,202 @@
+diff --git a/components/ungoogled/mb_switches.h b/components/ungoogled/mb_switches.h
+new file mode 100644
+index 0000000..8c3ab05
+--- /dev/null
++++ b/components/ungoogled/mb_switches.h
+@@ -0,0 +1,151 @@
++// Copyright 2026 The mb-chromium Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Command-line switches added by the mb patches. Header-only on purpose: the
++// renderer (blink), the browser and the network service all read them, and an
++// inline header needs no new GN dependency.
++//
++// Table-valued switches carry base64(UTF-8) text: one record per line, fields
++// separated by '\t'. base64 keeps non-ASCII names (fonts, voices, device
++// labels) intact through Windows command-line quoting and the
++// GetSwitchValueASCII() path.
++
++#ifndef COMPONENTS_UNGOOGLED_MB_SWITCHES_H_
++#define COMPONENTS_UNGOOGLED_MB_SWITCHES_H_
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/hash/hash.h"
++#include "base/strings/string_split.h"
++#include "base/strings/stringprintf.h"
++
++namespace mb_switches {
++
++// Font families that exist; every other family lookup fails.
++// One family per line.
++inline constexpr char kFonts[] = "mb-fonts";
++
++// UNMASKED_VENDOR_WEBGL / UNMASKED_RENDERER_WEBGL (plain ASCII values).
++inline constexpr char kWebGLVendor[] = "mb-webgl-vendor";
++inline constexpr char kWebGLRenderer[] = "mb-webgl-renderer";
++
++// GPUAdapterInfo: one line "vendor\tarchitecture\tdevice\tdescription".
++inline constexpr char kWebGPU[] = "mb-webgpu";
++
++// speechSynthesis.getVoices(): "name\tlang\tvoiceURI\tlocal(0|1)\tdefault(0|1)".
++inline constexpr char kVoices[] = "mb-voices";
++
++// enumerateDevices(): "kind\tlabel\tdeviceId\tgroup", kind is
++// audioinput | videoinput | audiooutput. Empty deviceId = derive from seed.
++inline constexpr char kMediaDevices[] = "mb-media-devices";
++
++// "host:port" of a SOCKS5 server (normally the local forwarder). WebRTC UDP
++// sockets then send everything through a UDP ASSOCIATE relay; if the
++// association fails the socket is closed instead of falling back to direct.
++inline constexpr char kUdpRelay[] = "mb-udp-relay";
++
++inline bool Has(const char* name) {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch(name);
++}
++
++inline std::string Ascii(const char* name) {
++  return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(name);
++}
++
++// Decodes a base64 table switch. Returns no rows if absent or malformed.
++inline std::vector<std::vector<std::string>> Table(const char* name) {
++  std::vector<std::vector<std::string>> rows;
++  const base::CommandLine* cl = base::CommandLine::ForCurrentProcess();
++  if (!cl->HasSwitch(name)) {
++    return rows;
++  }
++  std::string raw;
++  if (!base::Base64Decode(cl->GetSwitchValueASCII(name), &raw,
++                          base::Base64DecodePolicy::kForgiving)) {
++    return rows;
++  }
++  for (const std::string& line : base::SplitString(
++           raw, "\r\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    rows.push_back(base::SplitString(line, "\t", base::KEEP_WHITESPACE,
++                                     base::SPLIT_WANT_ALL));
++  }
++  return rows;
++}
++
++// 64 lowercase hex chars: the shape of a real Chrome media device/group id.
++inline std::string HexId(const std::string& material) {
++  std::string out;
++  for (char i = 'a'; i < 'a' + 8; ++i) {
++    const std::string round = material + i;
++    out += base::StringPrintf("%08x",
++                              base::PersistentHash(std::string_view(round)));
++  }
++  return out;
++}
++
++struct MediaDevice {
++  std::string kind;   // audioinput | videoinput | audiooutput
++  std::string label;
++  std::string id;     // "", "default", "communications" or a fixed id
++  std::string group;  // devices sharing a group get the same groupId
++};
++
++inline std::vector<MediaDevice> MediaDevices() {
++  std::vector<MediaDevice> out;
++  for (const auto& row : Table(kMediaDevices)) {
++    if (row.size() < 2 || row[0].empty()) {
++      continue;
++    }
++    out.push_back({row[0], row[1], row.size() > 2 ? row[2] : std::string(),
++                   row.size() > 3 ? row[3] : std::string()});
++  }
++  return out;
++}
++
++inline bool IsSpecialDeviceId(const std::string& id) {
++  return id == "default" || id == "communications";
++}
++
++// Ids for configured devices that have no real counterpart: stable per
++// profile seed and per origin, like Chrome's salted ids.
++inline std::string FakeDeviceId(const MediaDevice& d, const std::string& origin) {
++  if (!d.id.empty()) {
++    return d.id;
++  }
++  return HexId(Ascii("fingerprint") + "|dev|" + origin + "|" + d.kind + "|" +
++               d.label);
++}
++
++inline std::string FakeGroupId(const MediaDevice& d, const std::string& origin) {
++  return HexId(Ascii("fingerprint") + "|grp|" + origin + "|" +
++               (d.group.empty() ? d.label : d.group));
++}
++
++// Configured device a live capture track of |kind| maps to: special ids map
++// by id, anything else to the first ordinary device of that kind.
++inline const MediaDevice* DeviceForTrack(const std::vector<MediaDevice>& all,
++                                         const std::string& kind,
++                                         const std::string& real_id) {
++  const MediaDevice* first = nullptr;
++  for (const MediaDevice& d : all) {
++    if (d.kind != kind) {
++      continue;
++    }
++    if (IsSpecialDeviceId(real_id) && d.id == real_id) {
++      return &d;
++    }
++    if (!first && !IsSpecialDeviceId(d.id)) {
++      first = &d;
++    }
++  }
++  return first;
++}
++
++}  // namespace mb_switches
++
++#endif  // COMPONENTS_UNGOOGLED_MB_SWITCHES_H_
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index e150c1a..505aff3 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -83,6 +83,7 @@
+ #include "components/services/storage/public/cpp/quota_error_or.h"
+ #include "components/services/storage/public/mojom/cache_storage_control.mojom.h"
+ #include "components/tracing/common/tracing_switches.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "components/ungoogled/ungoogled_switches.h"
+ #include "components/viz/common/switches.h"
+ #include "components/viz/host/gpu_client.h"
+@@ -3787,6 +3788,12 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+       switches::kFingerprintPlatformVersion,
+       switches::kFingerprintLocation,
+       switches::kFingerprintTimezone,
++      mb_switches::kFonts,
++      mb_switches::kWebGLVendor,
++      mb_switches::kWebGLRenderer,
++      mb_switches::kWebGPU,
++      mb_switches::kVoices,
++      mb_switches::kMediaDevices,
+       switches::kForceDeviceScaleFactor,
+       switches::kForceDisplayColorProfile,
+       switches::kForceHighContrast,
+diff --git a/content/browser/service_host/utility_process_host.cc b/content/browser/service_host/utility_process_host.cc
+index 1b6c5d1..33bb005 100644
+--- a/content/browser/service_host/utility_process_host.cc
++++ b/content/browser/service_host/utility_process_host.cc
+@@ -21,6 +21,7 @@
+ #include "base/threading/thread.h"
+ #include "build/build_config.h"
+ #include "components/network_session_configurator/common/network_switches.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "components/services/storage/public/mojom/storage_service.mojom.h"
+ #include "content/browser/browser_child_process_host_impl.h"
+ #include "content/browser/child_process_host_impl.h"
+@@ -391,6 +392,7 @@ bool UtilityProcessHost::StartProcess() {
+       network::switches::kIgnoreCertificateErrorsSPKIList,
+       network::switches::kTestThirdPartyCookiePhaseout,
+       network::switches::kDisableSharedDictionaryStorageCleanupForTesting,
++      mb_switches::kUdpRelay,
+       sandbox::policy::switches::kNoSandbox,
+       sandbox::policy::switches::kDisableLandlockSandbox,
+       sandbox::policy::switches::kDisableSeccompFilterSandbox,

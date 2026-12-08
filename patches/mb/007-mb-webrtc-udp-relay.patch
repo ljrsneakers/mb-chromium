@@ -1,0 +1,201 @@
+diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_udp.cc
+index cf470a0..42dc1df 100644
+--- a/services/network/p2p/socket_udp.cc
++++ b/services/network/p2p/socket_udp.cc
+@@ -10,10 +10,12 @@
+ #include "base/memory/ptr_util.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "net/base/backoff_entry.h"
+ #include "net/base/io_buffer.h"
+ #include "net/base/net_errors.h"
+@@ -166,6 +168,67 @@ SetTosArguments GetSetTosEnumForLogging(net::DiffServCodePoint dscp,
+   return SetTosArguments::OTHER;
+ }
+ 
++// mb: parses --mb-udp-relay ("127.0.0.1:port"). Only loopback is accepted so
++// a bad value can never send traffic somewhere unexpected.
++bool MbGetUdpRelay(net::IPEndPoint* out) {
++  const std::string value = mb_switches::Ascii(mb_switches::kUdpRelay);
++  const size_t colon = value.rfind(':');
++  if (colon == std::string::npos) {
++    return false;
++  }
++  std::string host = value.substr(0, colon);
++  if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
++    host = host.substr(1, host.size() - 2);
++  }
++  net::IPAddress address;
++  unsigned port = 0;
++  if (!address.AssignFromIPLiteral(host) || !address.IsLoopback() ||
++      !base::StringToUint(value.substr(colon + 1), &port) || port == 0 ||
++      port > 65535) {
++    return false;
++  }
++  *out = net::IPEndPoint(address, static_cast<uint16_t>(port));
++  return true;
++}
++
++// mb: SOCKS5 UDP request header for `to`: RSV(2) FRAG(1) ATYP(1) ADDR PORT.
++std::vector<uint8_t> MbSocksUdpHeader(const net::IPEndPoint& to) {
++  std::vector<uint8_t> header = {0, 0, 0};
++  const net::IPAddress& address = to.address();
++  header.push_back(address.IsIPv4() ? 0x01 : 0x04);
++  const auto bytes = address.bytes();
++  header.insert(header.end(), bytes.begin(), bytes.end());
++  header.push_back(static_cast<uint8_t>(to.port() >> 8));
++  header.push_back(static_cast<uint8_t>(to.port() & 0xff));
++  return header;
++}
++
++// mb: strips the SOCKS5 UDP header; returns its length or 0 if malformed or
++// fragmented (FRAG != 0 is never produced by our relay).
++size_t MbParseSocksUdpHeader(base::span<const uint8_t> data,
++                             net::IPEndPoint* from) {
++  if (data.size() < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0) {
++    return 0;
++  }
++  size_t address_size = 0;
++  if (data[3] == 0x01) {
++    address_size = 4;
++  } else if (data[3] == 0x04) {
++    address_size = 16;
++  } else {
++    return 0;
++  }
++  const size_t header_size = 4 + address_size + 2;
++  if (data.size() < header_size) {
++    return 0;
++  }
++  const net::IPAddress address(data.subspan(4u, address_size));
++  const uint16_t port = static_cast<uint16_t>(
++      (data[4 + address_size] << 8) | data[4 + address_size + 1]);
++  *from = net::IPEndPoint(address, port);
++  return header_size;
++}
++
+ }  // namespace
+ 
+ namespace network {
+@@ -272,6 +335,31 @@ void P2PSocketUdp::Init(
+     return;
+   }
+ 
++  // mb: send everything through the local UDP relay. The socket bound above
++  // stays open only to report its address; traffic uses a loopback socket
++  // (Windows cannot send from a LAN-bound socket to 127.0.0.1). Without a
++  // working relay the socket fails instead of falling back to direct UDP.
++  if (mb_switches::Has(mb_switches::kUdpRelay)) {
++    net::IPEndPoint relay;
++    std::unique_ptr<net::DatagramServerSocket> relay_socket;
++    if (MbGetUdpRelay(&relay)) {
++      relay_socket = socket_factory_.Run(net_log());
++      if (relay_socket->Listen(net::IPEndPoint(relay.address(), 0)) !=
++          net::OK) {
++        relay_socket.reset();
++      }
++    }
++    if (!relay_socket) {
++      LOG(ERROR) << "mb: UDP relay unavailable, refusing direct UDP";
++      OnError();
++      return;
++    }
++    mb_relay_ = true;
++    mb_relay_endpoint_ = relay;
++    mb_host_socket_ = std::move(socket_);
++    socket_ = std::move(relay_socket);
++  }
++
+   // Setting recv socket buffer size.
+   if (socket_->SetReceiveBufferSize(kUdpRecvSocketBufferSize) != net::OK) {
+     LOG(WARNING) << "Failed to set socket receive buffer size to "
+@@ -285,7 +373,8 @@ void P2PSocketUdp::Init(
+   }
+ 
+   net::IPEndPoint address;
+-  result = socket_->GetLocalAddress(&address);
++  result = (mb_host_socket_ ? mb_host_socket_ : socket_)
++               ->GetLocalAddress(&address);
+   if (result < 0) {
+     LOG(ERROR) << "P2PSocketUdp::Init(): unable to get local address: "
+                << result;
+@@ -362,6 +451,20 @@ bool P2PSocketUdp::HandleReadResult(int result) {
+   if (result > 0) {
+     auto data = recv_buffer_->first(static_cast<size_t>(result));
+ 
++    // mb: only the relay may talk to a relayed socket; unwrap its framing so
++    // the rest of the code sees the real peer address.
++    if (mb_relay_) {
++      net::IPEndPoint from;
++      const size_t header_size = recv_address_ == mb_relay_endpoint_
++                                     ? MbParseSocksUdpHeader(data, &from)
++                                     : 0;
++      if (header_size == 0) {
++        return true;
++      }
++      recv_address_ = from;
++      data = data.subspan(header_size);
++    }
++
+     if (!connected_peers_.contains(recv_address_)) {
+       P2PSocket::StunMessageType type;
+       bool stun = GetStunPacketType(data, &type);
+@@ -475,16 +578,30 @@ bool P2PSocketUdp::DoSendToSocket(const P2PPendingPacket& packet,
+       &P2PSocketUdp::OnSend, base::Unretained(this), packet.id,
+       packet.packet_options.packet_id, send_time_ms);
+ 
++  scoped_refptr<net::IOBuffer> buffer = packet.data;
++  int length = static_cast<int>(packet.size);
++  net::IPEndPoint to = packet.to;
++  // mb: frame for the relay and send there instead of to the peer.
++  if (mb_relay_) {
++    std::vector<uint8_t> framed = MbSocksUdpHeader(packet.to);
++    const auto payload = packet.data->first(packet.size);
++    framed.insert(framed.end(), payload.begin(), payload.end());
++    buffer = base::MakeRefCounted<net::VectorIOBuffer>(
++        base::span<const uint8_t>(framed));
++    length = static_cast<int>(framed.size());
++    to = mb_relay_endpoint_;
++  }
++
+   // TODO(crbug.com/40489281): Pass traffic annotation after
+   // DatagramSocketServer is updated.
+-  int result = socket_->SendTo(packet.data.get(), packet.size, packet.to,
+-                               base::BindOnce(callback_binding));
++  int result =
++      socket_->SendTo(buffer.get(), length, to, base::BindOnce(callback_binding));
+ 
+   // sendto() may return an error, e.g. if we've received an ICMP Destination
+   // Unreachable message. When this happens try sending the same packet again,
+   // and just drop it if it fails again.
+   if (IsTransientError(result)) {
+-    result = socket_->SendTo(packet.data.get(), packet.size, packet.to,
++    result = socket_->SendTo(buffer.get(), length, to,
+                              std::move(callback_binding));
+   }
+ 
+diff --git a/services/network/p2p/socket_udp.h b/services/network/p2p/socket_udp.h
+index 71d219c..0c15413 100644
+--- a/services/network/p2p/socket_udp.h
++++ b/services/network/p2p/socket_udp.h
+@@ -212,6 +212,14 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocketUdp : public P2PSocket {
+   // The number of consecutive retries for a packet.  Retries stop after
+   // `kMaxSendRetries`.
+   int send_retry_count_ = 0;
++
++  // mb: with --mb-udp-relay every datagram goes to `mb_relay_endpoint_` (a
++  // local relay speaking SOCKS5 UDP framing, RFC 1928 section 7) from a socket
++  // bound to loopback; `socket_` is then that loopback socket and
++  // `mb_host_socket_` only keeps the address reported to the renderer.
++  bool mb_relay_ = false;
++  net::IPEndPoint mb_relay_endpoint_;
++  std::unique_ptr<net::DatagramServerSocket> mb_host_socket_;
+ };
+ 
+ }  // namespace network

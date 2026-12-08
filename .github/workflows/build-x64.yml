@@ -1,0 +1,25 @@
+name: build-x64
+on:
+  workflow_dispatch:
+    inputs:
+      resume_run_id:
+        description: 'Continue from the build-artifact of this run id (leave empty for a fresh build)'
+        required: false
+        default: ''
+  push:
+    tags:
+      - '*'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: build-x64-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: ./.github/workflows/reusable-build.yml
+    with:
+      resume_run_id: ${{ inputs.resume_run_id || '' }}

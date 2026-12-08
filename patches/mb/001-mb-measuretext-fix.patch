@@ -1,0 +1,15 @@
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+index 7033430..c00a132 100644
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -1201,7 +1201,9 @@ TextMetrics* BaseRenderingContext2D::measureText(const String& text) {
+      // 映射到[-0.5, 0.5]范围
+     double norm_x = (hash_val_x & 0xFFFFFFFF) / 4294967295.0 - 0.5;
+     // 使用 0.00001 作为因子 (相当于原来的 1/100000.0)
+-    double noise_x = norm_x * 0.00001;
++    // mb: Shuffle() multiplies every metric by this factor, so it must stay
++    // close to 1.0 (bare norm_x * 1e-5 collapsed all widths to ~0).
++    double noise_x = 1.0 + norm_x * 0.00001;
+     if (HostAsOffscreenCanvas()) {
+       if (auto* window = DynamicTo<LocalDOMWindow>(GetTopExecutionContext())) {
+         if (window->GetFrame() && window->GetFrame()->GetDocument() && text.length() > 0) {

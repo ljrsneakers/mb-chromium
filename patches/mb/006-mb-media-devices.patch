@@ -1,0 +1,192 @@
+diff --git a/third_party/blink/renderer/modules/mediastream/media_devices.cc b/third_party/blink/renderer/modules/mediastream/media_devices.cc
+index 18855d9..86cdcbc 100644
+--- a/third_party/blink/renderer/modules/mediastream/media_devices.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_devices.cc
+@@ -13,6 +13,7 @@
+ #include "base/strings/strcat.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/uuid.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "build/build_config.h"
+ #include "media/base/media_permission.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+@@ -481,6 +482,103 @@ void RecordUma(EnumerateDevicesFirstStateOnContextDestroyed value) {
+       value);
+ }
+ 
++// mb: rewrites the browser's enumeration with the --mb-media-devices list.
++// Configured devices are matched onto real ones (special ids by id, ordinary
++// devices in order) and keep the real, already-salted ids so that
++// getUserMedia({deviceId}) keeps working; only labels and the count change.
++// Extra configured devices get seed+origin derived ids. Without permission a
++// kind shows at most one blank entry, as Chrome does.
++void MbApplyConfiguredDevices(
++    Vector<Vector<WebMediaDeviceInfo>>& enumeration,
++    Vector<mojom::blink::VideoInputDeviceCapabilitiesPtr>& video_caps,
++    Vector<mojom::blink::AudioInputDeviceCapabilitiesPtr>& audio_caps,
++    const std::string& origin) {
++  const std::vector<mb_switches::MediaDevice> all = mb_switches::MediaDevices();
++  Vector<mojom::blink::VideoInputDeviceCapabilitiesPtr> new_video_caps;
++  Vector<mojom::blink::AudioInputDeviceCapabilitiesPtr> new_audio_caps;
++  for (wtf_size_t t = 0; t < enumeration.size(); ++t) {
++    const auto type = static_cast<mojom::blink::MediaDeviceType>(t);
++    const char* kind =
++        type == mojom::blink::MediaDeviceType::kMediaAudioInput   ? "audioinput"
++        : type == mojom::blink::MediaDeviceType::kMediaVideoInput ? "videoinput"
++                                                                  : "audiooutput";
++    const Vector<WebMediaDeviceInfo>& real = enumeration[t];
++    bool authorized = false;
++    for (const WebMediaDeviceInfo& r : real) {
++      authorized = authorized || !r.device_id.empty();
++    }
++    std::vector<const mb_switches::MediaDevice*> wanted;
++    for (const mb_switches::MediaDevice& d : all) {
++      if (d.kind == kind) {
++        wanted.push_back(&d);
++      }
++    }
++
++    Vector<WebMediaDeviceInfo> out;
++    if (!authorized) {
++      if (!wanted.empty()) {
++        out.push_back(WebMediaDeviceInfo());
++      }
++      enumeration[t] = std::move(out);
++      continue;
++    }
++
++    Vector<bool> used(real.size(), false);
++    for (const mb_switches::MediaDevice* d : wanted) {
++      int match = -1;
++      for (wtf_size_t r = 0; r < real.size() && match < 0; ++r) {
++        if (used[r]) {
++          continue;
++        }
++        const bool real_special =
++            mb_switches::IsSpecialDeviceId(real[r].device_id);
++        if (mb_switches::IsSpecialDeviceId(d->id)
++                ? real[r].device_id == d->id
++                : (d->id.empty() && !real_special)) {
++          match = static_cast<int>(r);
++        }
++      }
++      WebMediaDeviceInfo info;
++      if (match >= 0) {
++        used[match] = true;
++        info = real[match];
++      } else {
++        info.device_id = mb_switches::FakeDeviceId(*d, origin);
++        info.group_id = mb_switches::FakeGroupId(*d, origin);
++      }
++      info.label = d->label;
++      out.push_back(info);
++
++      // Capabilities are indexed like the devices; reuse the matched real
++      // device's (or the first one's) so getCapabilities() stays plausible.
++      const wtf_size_t src = match >= 0 ? static_cast<wtf_size_t>(match) : 0;
++      if (type == mojom::blink::MediaDeviceType::kMediaVideoInput &&
++          src < video_caps.size()) {
++        new_video_caps.push_back(video_caps[src].Clone());
++      }
++      if (type == mojom::blink::MediaDeviceType::kMediaAudioInput &&
++          src < audio_caps.size()) {
++        new_audio_caps.push_back(audio_caps[src].Clone());
++      }
++    }
++    enumeration[t] = std::move(out);
++  }
++  const auto count = [&](mojom::blink::MediaDeviceType type) {
++    return enumeration[static_cast<wtf_size_t>(type)].size();
++  };
++  // Keep the "empty or same size" invariant DevicesEnumerated() relies on.
++  if (new_video_caps.size() !=
++      count(mojom::blink::MediaDeviceType::kMediaVideoInput)) {
++    new_video_caps.clear();
++  }
++  if (new_audio_caps.size() !=
++      count(mojom::blink::MediaDeviceType::kMediaAudioInput)) {
++    new_audio_caps.clear();
++  }
++  video_caps = std::move(new_video_caps);
++  audio_caps = std::move(new_audio_caps);
++}
++
+ }  // namespace
+ 
+ const char MediaDevices::kSupplementName[] = "MediaDevices";
+@@ -1438,16 +1536,30 @@ void MediaDevices::DevicesEnumerated(
+               audio_input_capabilities.size());
+   }
+ 
++  // mb: optionally present the configured devices instead of the host's.
++  Vector<Vector<WebMediaDeviceInfo>> mb_enumeration;
++  const Vector<Vector<WebMediaDeviceInfo>>* devices = &enumeration;
++  if (mb_switches::Has(mb_switches::kMediaDevices)) {
++    mb_enumeration = enumeration;
++    MbApplyConfiguredDevices(
++        mb_enumeration, video_input_capabilities, audio_input_capabilities,
++        ExecutionContext::From(script_state)
++            ->GetSecurityOrigin()
++            ->ToString()
++            .Utf8());
++    devices = &mb_enumeration;
++  }
++
+   MediaDeviceInfoVector media_devices;
+   bool result_contains_nonempty_input_device_ids = false;
+   for (wtf_size_t i = 0;
+        i < static_cast<wtf_size_t>(
+                mojom::blink::MediaDeviceType::kNumMediaDeviceTypes);
+        ++i) {
+-    for (wtf_size_t j = 0; j < enumeration[i].size(); ++j) {
++    for (wtf_size_t j = 0; j < (*devices)[i].size(); ++j) {
+       mojom::blink::MediaDeviceType device_type =
+           static_cast<mojom::blink::MediaDeviceType>(i);
+-      WebMediaDeviceInfo device_info = enumeration[i][j];
++      WebMediaDeviceInfo device_info = (*devices)[i][j];
+       String device_label = String::FromUtf8(device_info.label);
+       if (device_type == mojom::blink::MediaDeviceType::kMediaAudioInput ||
+           device_type == mojom::blink::MediaDeviceType::kMediaVideoInput) {
+diff --git a/third_party/blink/renderer/modules/mediastream/media_stream_track_impl.cc b/third_party/blink/renderer/modules/mediastream/media_stream_track_impl.cc
+index b72e6ca..f50d3d7 100644
+--- a/third_party/blink/renderer/modules/mediastream/media_stream_track_impl.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_stream_track_impl.cc
+@@ -31,6 +31,7 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/strings/to_string.h"
+ #include "build/build_config.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "media/base/media_switches.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/mediastream/media_stream_request.h"
+@@ -335,6 +336,30 @@ String MediaStreamTrackImpl::id() const {
+ }
+ 
+ String MediaStreamTrackImpl::label() const {
++  // mb: camera/microphone tracks report the configured device name, matching
++  // what enumerateDevices() shows. Screen, canvas, WebAudio and remote tracks
++  // are left alone.
++  if (mb_switches::Has(mb_switches::kMediaDevices)) {
++    std::optional<const MediaStreamDevice> source_device = device();
++    if (source_device.has_value() &&
++        (source_device->type ==
++             mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE ||
++         source_device->type ==
++             mojom::blink::MediaStreamType::DEVICE_VIDEO_CAPTURE)) {
++      const std::vector<mb_switches::MediaDevice> all =
++          mb_switches::MediaDevices();
++      const mb_switches::MediaDevice* d = mb_switches::DeviceForTrack(
++          all,
++          source_device->type ==
++                  mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE
++              ? "audioinput"
++              : "videoinput",
++          source_device->id);
++      if (d) {
++        return String::FromUtf8(d->label);
++      }
++    }
++  }
+   return component_->GetSourceName();
+ }
+ 

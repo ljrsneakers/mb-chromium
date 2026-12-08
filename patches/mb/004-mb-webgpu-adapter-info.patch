@@ -1,0 +1,35 @@
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+index 4e4ca8d..c7b7ccc 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter.h"
+ 
++#include "components/ungoogled/mb_switches.h"
+ #include "services/metrics/public/cpp/ukm_builders.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_object_builder.h"
+@@ -103,6 +104,22 @@ GPUAdapter::GPUAdapter(
+   }
+   description_ = String::FromUtf8(info.device);
+   driver_ = String::FromUtf8(info.description);
++  // mb: report the configured GPU (kept consistent with the WebGL strings by
++  // the launcher) instead of the host adapter.
++  if (adapter_type_ != wgpu::AdapterType::CPU) {
++    const auto rows = mb_switches::Table(mb_switches::kWebGPU);
++    if (!rows.empty() && rows[0].size() >= 2) {
++      const auto& row = rows[0];
++      vendor_ = String::FromUtf8(row[0]);
++      architecture_ = String::FromUtf8(row[1]);
++      if (row.size() >= 3) {
++        device_ = String::FromUtf8(row[2]);
++      }
++      if (row.size() >= 4) {
++        description_ = String::FromUtf8(row[3]);
++      }
++    }
++  }
+   if (supportsPropertiesD3D) {
+     d3d_shader_model_ = d3dProperties.shaderModel;
+   }
