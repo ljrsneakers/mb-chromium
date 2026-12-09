@@ -172,7 +172,7 @@ index 0000000..a6c2020
 +
 +#endif  // COMPONENTS_UNGOOGLED_MB_SWITCHES_H_
 diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
-index e150c1a..194cd13 100644
+index e150c1a..70173dc 100644
 --- a/content/browser/renderer_host/render_process_host_impl.cc
 +++ b/content/browser/renderer_host/render_process_host_impl.cc
 @@ -83,6 +83,7 @@
@@ -183,7 +183,7 @@ index e150c1a..194cd13 100644
  #include "components/ungoogled/ungoogled_switches.h"
  #include "components/viz/common/switches.h"
  #include "components/viz/host/gpu_client.h"
-@@ -3787,6 +3788,14 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+@@ -3787,6 +3788,15 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
        switches::kFingerprintPlatformVersion,
        switches::kFingerprintLocation,
        switches::kFingerprintTimezone,
@@ -195,6 +195,7 @@ index e150c1a..194cd13 100644
 +      mb_switches::kMediaDevices,
 +      mb_switches::kNet,
 +      mb_switches::kScreen,
++      mb_switches::kUaModel,
        switches::kForceDeviceScaleFactor,
        switches::kForceDisplayColorProfile,
        switches::kForceHighContrast,
