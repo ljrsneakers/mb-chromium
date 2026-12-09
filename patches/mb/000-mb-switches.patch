@@ -1,9 +1,9 @@
 diff --git a/components/ungoogled/mb_switches.h b/components/ungoogled/mb_switches.h
 new file mode 100644
-index 0000000..d0cb82e
+index 0000000..a6c2020
 --- /dev/null
 +++ b/components/ungoogled/mb_switches.h
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,167 @@
 +// Copyright 2026 The mb-chromium Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -63,6 +63,13 @@ index 0000000..d0cb82e
 +// "type,rtt_ms,downlink_mbps[,downlink_max_mbps]", type is wifi | ethernet |
 +// cellular2g | cellular3g | cellular4g. onLine stays real.
 +inline constexpr char kNet[] = "mb-net";
++
++// The screen every frame of every renderer process reports (screen.*,
++// device-width/height media queries, screen.orientation), so cross-site
++// iframes agree with the main frame: "width,height[,avail_width,avail_height
++// [,avail_left,avail_top]]" in DIPs. One screen, not extended; the device
++// scale factor stays real.
++inline constexpr char kScreen[] = "mb-screen";
 +
 +inline bool Has(const char* name) {
 +  return base::CommandLine::ForCurrentProcess()->HasSwitch(name);
@@ -165,7 +172,7 @@ index 0000000..d0cb82e
 +
 +#endif  // COMPONENTS_UNGOOGLED_MB_SWITCHES_H_
 diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
-index e150c1a..b335c66 100644
+index e150c1a..194cd13 100644
 --- a/content/browser/renderer_host/render_process_host_impl.cc
 +++ b/content/browser/renderer_host/render_process_host_impl.cc
 @@ -83,6 +83,7 @@
@@ -176,7 +183,7 @@ index e150c1a..b335c66 100644
  #include "components/ungoogled/ungoogled_switches.h"
  #include "components/viz/common/switches.h"
  #include "components/viz/host/gpu_client.h"
-@@ -3787,6 +3788,13 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+@@ -3787,6 +3788,14 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
        switches::kFingerprintPlatformVersion,
        switches::kFingerprintLocation,
        switches::kFingerprintTimezone,
@@ -187,6 +194,7 @@ index e150c1a..b335c66 100644
 +      mb_switches::kVoices,
 +      mb_switches::kMediaDevices,
 +      mb_switches::kNet,
++      mb_switches::kScreen,
        switches::kForceDeviceScaleFactor,
        switches::kForceDisplayColorProfile,
        switches::kForceHighContrast,

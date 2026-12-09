@@ -1,0 +1,132 @@
+diff --git a/third_party/blink/renderer/core/page/chrome_client_impl.cc b/third_party/blink/renderer/core/page/chrome_client_impl.cc
+index 3bb744b..d360605 100644
+--- a/third_party/blink/renderer/core/page/chrome_client_impl.cc
++++ b/third_party/blink/renderer/core/page/chrome_client_impl.cc
+@@ -35,8 +35,12 @@
+ #include <optional>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/debug/alias.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
+ #include "build/build_config.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "cc/animation/animation_host.h"
+ #include "cc/animation/animation_timeline.h"
+ #include "cc/layers/picture_layer.h"
+@@ -622,14 +626,92 @@ float ChromeClientImpl::WindowToViewportScalar(LocalFrame* frame,
+   return scalar_value;
+ }
+ 
++namespace {
++
++// --mb-screen, parsed once per renderer process.
++struct MbScreen {
++  bool enabled = false;
++  gfx::Rect rect;
++  gfx::Rect available;
++};
++
++MbScreen ParseMbScreen() {
++  MbScreen out;
++  const base::CommandLine* cl = base::CommandLine::ForCurrentProcess();
++  if (!cl->HasSwitch(mb_switches::kScreen)) {
++    return out;
++  }
++  std::vector<int> v;
++  for (const std::string& part :
++       base::SplitString(cl->GetSwitchValueASCII(mb_switches::kScreen), ",",
++                         base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    int n = 0;
++    if (!base::StringToInt(part, &n) || n < 0 || n > 16384) {
++      return out;
++    }
++    v.push_back(n);
++  }
++  if (v.size() != 2 && v.size() != 4 && v.size() != 6) {
++    return out;
++  }
++  if (v[0] < 100 || v[1] < 100) {
++    return out;
++  }
++  gfx::Rect rect(0, 0, v[0], v[1]);
++  gfx::Rect available = rect;
++  if (v.size() >= 4) {
++    available = gfx::Rect(v.size() == 6 ? v[4] : 0, v.size() == 6 ? v[5] : 0,
++                          v[2], v[3]);
++  }
++  if (available.IsEmpty() || !rect.Contains(available)) {
++    return out;
++  }
++  out.enabled = true;
++  out.rect = rect;
++  out.available = available;
++  return out;
++}
++
++const MbScreen& GetMbScreen() {
++  static const MbScreen screen = ParseMbScreen();
++  return screen;
++}
++
++}  // namespace
++
+ const display::ScreenInfo& ChromeClientImpl::GetScreenInfo(
+     LocalFrame& frame) const {
++  if (GetMbScreen().enabled) {
++    return GetScreenInfos(frame).current();
++  }
+   return frame.GetWidgetForLocalRoot()->GetScreenInfo();
+ }
+ 
+ const display::ScreenInfos& ChromeClientImpl::GetScreenInfos(
+     LocalFrame& frame) const {
+-  return frame.GetWidgetForLocalRoot()->GetScreenInfos();
++  const display::ScreenInfos& real =
++      frame.GetWidgetForLocalRoot()->GetScreenInfos();
++  const MbScreen& mb = GetMbScreen();
++  if (!mb.enabled) {
++    return real;
++  }
++  // One screen of the configured size wherever this frame lives (main frame,
++  // cross-site iframe, popup). Display id, colour depth and scale factor stay
++  // those of the real current screen, so layout and painting are unchanged.
++  display::ScreenInfos infos(real.current());
++  infos.system_cursor_size = real.system_cursor_size;
++  display::ScreenInfo& info = infos.mutable_current();
++  info.rect = mb.rect;
++  info.available_rect = mb.available;
++  info.is_extended = false;
++  info.is_primary = true;
++  info.orientation_angle = 0;
++  info.orientation_type =
++      mb.rect.height() > mb.rect.width()
++          ? display::mojom::ScreenOrientation::kPortraitPrimary
++          : display::mojom::ScreenOrientation::kLandscapePrimary;
++  mb_screen_infos_ = infos;
++  return mb_screen_infos_;
+ }
+ 
+ const display::ScreenInfo& ChromeClientImpl::GetOriginalScreenInfo(
+diff --git a/third_party/blink/renderer/core/page/chrome_client_impl.h b/third_party/blink/renderer/core/page/chrome_client_impl.h
+index 60738c1..2626f30 100644
+--- a/third_party/blink/renderer/core/page/chrome_client_impl.h
++++ b/third_party/blink/renderer/core/page/chrome_client_impl.h
+@@ -45,6 +45,7 @@
+ #include "third_party/blink/renderer/platform/graphics/touch_action.h"
+ #include "third_party/blink/renderer/platform/heap/collection_support/heap_hash_set.h"
+ #include "ui/base/cursor/cursor.h"
++#include "ui/display/screen_infos.h"
+ 
+ namespace ui {
+ class Cursor;
+@@ -369,6 +370,8 @@ class CORE_EXPORT ChromeClientImpl final : public ChromeClient {
+   bool did_request_non_empty_tool_tip_;
+   std::optional<bool> before_unload_confirm_panel_result_for_testing_;
+   HeapHashSet<WeakMember<CommitObserver>> commit_observers_;
++  // --mb-screen: what GetScreenInfos() hands out (one screen, see the .cc).
++  mutable display::ScreenInfos mb_screen_infos_;
+ 
+   // On Mac and Android Java UI, the select popups are rendered by the
+   // browser.
