@@ -1,0 +1,161 @@
+diff --git a/third_party/blink/renderer/platform/network/network_state_notifier.cc b/third_party/blink/renderer/platform/network/network_state_notifier.cc
+index ed69c14..a0b5e3c 100644
+--- a/third_party/blink/renderer/platform/network/network_state_notifier.cc
++++ b/third_party/blink/renderer/platform/network/network_state_notifier.cc
+@@ -28,8 +28,11 @@
+ #include <array>
+ #include <memory>
+ 
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
+ #include "base/synchronization/lock.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "net/nqe/effective_connection_type.h"
+ #include "net/nqe/network_quality_estimator_params.h"
+ #include "services/network/public/cpp/client_hints.h"
+@@ -69,6 +72,104 @@ constexpr std::array<double, kNumEffectiveConnectionTypes>
+     kTypicalDownlinkMbpsEffectiveConnectionType = {0,     0,     0.040,
+                                                    0.075, 0.400, 1.600};
+ 
++// mb: --mb-net pins what pages read from navigator.connection. The values are
++// re-applied on every write to |state_| (the browser pushes the real ones when
++// the renderer starts and whenever the network changes), so every renderer
++// process -- each page, frame and worker -- reports the profile's values and
++// no change event fires. onLine and DevTools emulation (|override_|) stay real.
++struct MbNet {
++  bool enabled = false;
++  WebConnectionType type = kWebConnectionTypeUnknown;
++  std::optional<double> max_mbps;
++  base::TimeDelta rtt;
++  double downlink_mbps = 0;
++  WebEffectiveConnectionType effective_type =
++      WebEffectiveConnectionType::kType4G;
++};
++
++MbNet ParseMbNet() {
++  MbNet net;
++  if (!mb_switches::Has(mb_switches::kNet)) {
++    return net;
++  }
++  const std::vector<std::string> f =
++      base::SplitString(mb_switches::Ascii(mb_switches::kNet), ",",
++                        base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
++  if (f.size() < 3) {
++    return net;
++  }
++  static constexpr struct {
++    const char* name;
++    WebConnectionType type;
++  } kTypes[] = {
++      {"wifi", kWebConnectionTypeWifi},
++      {"ethernet", kWebConnectionTypeEthernet},
++      {"cellular2g", kWebConnectionTypeCellular2G},
++      {"cellular3g", kWebConnectionTypeCellular3G},
++      {"cellular4g", kWebConnectionTypeCellular4G},
++  };
++  bool known = false;
++  for (const auto& t : kTypes) {
++    if (f[0] == t.name) {
++      net.type = t.type;
++      known = true;
++    }
++  }
++  int rtt_ms = 0;
++  double downlink = 0;
++  if (!known || !base::StringToInt(f[1], &rtt_ms) || rtt_ms < 0 ||
++      rtt_ms > 60000 || !base::StringToDouble(f[2], &downlink) ||
++      !(downlink >= 0 && downlink < 1e6)) {
++    return net;
++  }
++  double max_mbps = 0;
++  if (f.size() > 3 && base::StringToDouble(f[3], &max_mbps) &&
++      max_mbps >= 0 && max_mbps < 1e6) {
++    net.max_mbps = max_mbps;
++  }
++  net.rtt = base::Milliseconds(rtt_ms);
++  net.downlink_mbps = downlink;
++  // Same thresholds as SetNetworkConnectionInfoOverride().
++  if (net.rtt >= net::kHttpRttEffectiveConnectionTypeThresholds[static_cast<
++                     size_t>(EffectiveConnectionType::
++                                 kEffectiveConnectionSlow2GType)]) {
++    net.effective_type = WebEffectiveConnectionType::kTypeSlow2G;
++  } else if (net.rtt >=
++             net::kHttpRttEffectiveConnectionTypeThresholds[static_cast<
++                 size_t>(EffectiveConnectionType::kEffectiveConnection2GType)]) {
++    net.effective_type = WebEffectiveConnectionType::kType2G;
++  } else if (net.rtt >=
++             net::kHttpRttEffectiveConnectionTypeThresholds[static_cast<
++                 size_t>(EffectiveConnectionType::kEffectiveConnection3GType)]) {
++    net.effective_type = WebEffectiveConnectionType::kType3G;
++  }
++  net.enabled = true;
++  return net;
++}
++
++const MbNet& GetMbNet() {
++  static const MbNet net = ParseMbNet();
++  return net;
++}
++
++void ApplyMbNet(NetworkStateNotifier::NetworkState& state) {
++  const MbNet& net = GetMbNet();
++  if (!net.enabled) {
++    return;
++  }
++  // connection_initialized is left to the real first SetWebConnection(), so
++  // no change event fires at startup either.
++  state.type = net.type;
++  if (net.max_mbps) {
++    state.max_bandwidth_mbps = *net.max_mbps;
++  }
++  state.effective_type = net.effective_type;
++  state.http_rtt = net.rtt;
++  state.transport_rtt = net.rtt;
++  state.downlink_throughput_mbps = net.downlink_mbps;
++  state.network_quality_web_holdback = std::nullopt;
++}
++
+ }  // namespace
+ 
+ NetworkStateNotifier& GetNetworkStateNotifier() {
+@@ -127,6 +228,7 @@ void NetworkStateNotifier::SetOnLine(bool on_line) {
+     base::AutoLock locker(lock_);
+     state_.on_line_initialized = true;
+     state_.on_line = on_line;
++    ApplyMbNet(state_);
+   }
+ }
+ 
+@@ -139,6 +241,7 @@ void NetworkStateNotifier::SetWebConnection(WebConnectionType type,
+     state_.connection_initialized = true;
+     state_.type = type;
+     state_.max_bandwidth_mbps = max_bandwidth_mbps;
++    ApplyMbNet(state_);
+   }
+ }
+ 
+@@ -166,6 +269,7 @@ void NetworkStateNotifier::SetNetworkQuality(WebEffectiveConnectionType type,
+       state_.downlink_throughput_mbps =
+           static_cast<double>(downlink_throughput_kbps) / 1000;
+     }
++    ApplyMbNet(state_);
+   }
+ }
+ 
+@@ -179,6 +283,7 @@ void NetworkStateNotifier::SetNetworkQualityWebHoldback(
+     base::AutoLock locker(lock_);
+ 
+     state_.network_quality_web_holdback = type;
++    ApplyMbNet(state_);
+   }
+ }
+ 
+@@ -197,6 +302,7 @@ void NetworkStateNotifier::SetSaveDataEnabled(bool enabled) {
+   {
+     base::AutoLock locker(lock_);
+     state_.save_data = enabled;
++    ApplyMbNet(state_);
+   }
+ }
+ 

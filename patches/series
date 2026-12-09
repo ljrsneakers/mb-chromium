@@ -31,3 +31,4 @@ mb/006-mb-media-devices.patch
 mb/007-mb-webrtc-udp-relay.patch
 mb/008-mb-webrtc-named-servers.patch
 mb/009-mb-mobile-platform.patch
+mb/010-mb-netinfo.patch

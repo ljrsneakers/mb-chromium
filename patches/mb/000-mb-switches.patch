@@ -1,9 +1,9 @@
 diff --git a/components/ungoogled/mb_switches.h b/components/ungoogled/mb_switches.h
 new file mode 100644
-index 0000000..aeb7210
+index 0000000..d0cb82e
 --- /dev/null
 +++ b/components/ungoogled/mb_switches.h
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,160 @@
 +// Copyright 2026 The mb-chromium Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -58,6 +58,11 @@ index 0000000..aeb7210
 +// Device model for the UA client hints of mobile profiles
 +// (--fingerprint-platform=android|ios), e.g. "Pixel 8". Plain ASCII.
 +inline constexpr char kUaModel[] = "mb-ua-model";
++
++// navigator.connection of every renderer process (pages, frames, workers):
++// "type,rtt_ms,downlink_mbps[,downlink_max_mbps]", type is wifi | ethernet |
++// cellular2g | cellular3g | cellular4g. onLine stays real.
++inline constexpr char kNet[] = "mb-net";
 +
 +inline bool Has(const char* name) {
 +  return base::CommandLine::ForCurrentProcess()->HasSwitch(name);
@@ -160,7 +165,7 @@ index 0000000..aeb7210
 +
 +#endif  // COMPONENTS_UNGOOGLED_MB_SWITCHES_H_
 diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
-index e150c1a..505aff3 100644
+index e150c1a..b335c66 100644
 --- a/content/browser/renderer_host/render_process_host_impl.cc
 +++ b/content/browser/renderer_host/render_process_host_impl.cc
 @@ -83,6 +83,7 @@
@@ -171,7 +176,7 @@ index e150c1a..505aff3 100644
  #include "components/ungoogled/ungoogled_switches.h"
  #include "components/viz/common/switches.h"
  #include "components/viz/host/gpu_client.h"
-@@ -3787,6 +3788,12 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+@@ -3787,6 +3788,13 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
        switches::kFingerprintPlatformVersion,
        switches::kFingerprintLocation,
        switches::kFingerprintTimezone,
@@ -181,6 +186,7 @@ index e150c1a..505aff3 100644
 +      mb_switches::kWebGPU,
 +      mb_switches::kVoices,
 +      mb_switches::kMediaDevices,
++      mb_switches::kNet,
        switches::kForceDeviceScaleFactor,
        switches::kForceDisplayColorProfile,
        switches::kForceHighContrast,
