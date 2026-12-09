@@ -1,5 +1,5 @@
 diff --git a/third_party/blink/renderer/platform/network/network_state_notifier.cc b/third_party/blink/renderer/platform/network/network_state_notifier.cc
-index ed69c14..a0b5e3c 100644
+index ed69c14..1627b6a 100644
 --- a/third_party/blink/renderer/platform/network/network_state_notifier.cc
 +++ b/third_party/blink/renderer/platform/network/network_state_notifier.cc
 @@ -28,8 +28,11 @@
@@ -34,15 +34,15 @@ index ed69c14..a0b5e3c 100644
 +};
 +
 +MbNet ParseMbNet() {
-+  MbNet net;
++  MbNet out;
 +  if (!mb_switches::Has(mb_switches::kNet)) {
-+    return net;
++    return out;
 +  }
 +  const std::vector<std::string> f =
 +      base::SplitString(mb_switches::Ascii(mb_switches::kNet), ",",
 +                        base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
 +  if (f.size() < 3) {
-+    return net;
++    return out;
 +  }
 +  static constexpr struct {
 +    const char* name;
@@ -57,7 +57,7 @@ index ed69c14..a0b5e3c 100644
 +  bool known = false;
 +  for (const auto& t : kTypes) {
 +    if (f[0] == t.name) {
-+      net.type = t.type;
++      out.type = t.type;
 +      known = true;
 +    }
 +  }
@@ -66,31 +66,31 @@ index ed69c14..a0b5e3c 100644
 +  if (!known || !base::StringToInt(f[1], &rtt_ms) || rtt_ms < 0 ||
 +      rtt_ms > 60000 || !base::StringToDouble(f[2], &downlink) ||
 +      !(downlink >= 0 && downlink < 1e6)) {
-+    return net;
++    return out;
 +  }
 +  double max_mbps = 0;
 +  if (f.size() > 3 && base::StringToDouble(f[3], &max_mbps) &&
 +      max_mbps >= 0 && max_mbps < 1e6) {
-+    net.max_mbps = max_mbps;
++    out.max_mbps = max_mbps;
 +  }
-+  net.rtt = base::Milliseconds(rtt_ms);
-+  net.downlink_mbps = downlink;
++  out.rtt = base::Milliseconds(rtt_ms);
++  out.downlink_mbps = downlink;
 +  // Same thresholds as SetNetworkConnectionInfoOverride().
-+  if (net.rtt >= net::kHttpRttEffectiveConnectionTypeThresholds[static_cast<
++  if (out.rtt >= net::kHttpRttEffectiveConnectionTypeThresholds[static_cast<
 +                     size_t>(EffectiveConnectionType::
 +                                 kEffectiveConnectionSlow2GType)]) {
-+    net.effective_type = WebEffectiveConnectionType::kTypeSlow2G;
-+  } else if (net.rtt >=
++    out.effective_type = WebEffectiveConnectionType::kTypeSlow2G;
++  } else if (out.rtt >=
 +             net::kHttpRttEffectiveConnectionTypeThresholds[static_cast<
 +                 size_t>(EffectiveConnectionType::kEffectiveConnection2GType)]) {
-+    net.effective_type = WebEffectiveConnectionType::kType2G;
-+  } else if (net.rtt >=
++    out.effective_type = WebEffectiveConnectionType::kType2G;
++  } else if (out.rtt >=
 +             net::kHttpRttEffectiveConnectionTypeThresholds[static_cast<
 +                 size_t>(EffectiveConnectionType::kEffectiveConnection3GType)]) {
-+    net.effective_type = WebEffectiveConnectionType::kType3G;
++    out.effective_type = WebEffectiveConnectionType::kType3G;
 +  }
-+  net.enabled = true;
-+  return net;
++  out.enabled = true;
++  return out;
 +}
 +
 +const MbNet& GetMbNet() {
