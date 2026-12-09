@@ -1,0 +1,100 @@
+diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+index 9501c0d..22e3d8b 100644
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+@@ -26,6 +26,7 @@
+ #include "third_party/blink/renderer/modules/webaudio/offline_audio_context.h"
+ 
+ #include "base/command_line.h"
++#include "base/hash/hash.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "media/base/audio_glitch_info.h"
+@@ -37,6 +38,7 @@
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/modules/webaudio/audio_buffer.h"
+ #include "third_party/blink/renderer/modules/webaudio/audio_listener.h"
+ #include "third_party/blink/renderer/modules/webaudio/deferred_task_handler.h"
+ #include "third_party/blink/renderer/modules/webaudio/offline_audio_completion_event.h"
+@@ -218,18 +220,63 @@ OfflineAudioContext::OfflineAudioContext(LocalDOMWindow* window,
+                        ContextType::kOfflineContext,
+                        render_quantum_frames),
+       total_render_frames_(number_of_frames) {
+-  float adjusted_sample_rate = sample_rate;
+-  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+-  if (!command_line->HasSwitch(switches::kDisableSpoofing) ||
+-      command_line->GetSwitchValueASCII(switches::kDisableSpoofing).find("audio") == std::string::npos) {
+-    adjusted_sample_rate += getSampleRateNoise(sample_rate);
+-  }
+-
++  // mb: the sample rate stays exactly as asked (the shifted one could be read
++  // back, e.g. 44100.00390625); the noise goes into the rendered samples, see
++  // MbApplyAudioNoise().
+   destination_node_ = OfflineAudioDestinationNode::Create(
+-      this, number_of_channels, total_render_frames_, adjusted_sample_rate);
++      this, number_of_channels, total_render_frames_, sample_rate);
+   Initialize();
+ }
+ 
++namespace {
++
++bool MbAudioNoiseEnabled() {
++  const base::CommandLine* cl = base::CommandLine::ForCurrentProcess();
++  if (!cl->HasSwitch(switches::kFingerprint) ||
++      cl->GetSwitchValueASCII(switches::kFingerprint).empty()) {
++    return false;
++  }
++  return !cl->HasSwitch(switches::kDisableSpoofing) ||
++         cl->GetSwitchValueASCII(switches::kDisableSpoofing).find("audio") ==
++             std::string::npos;
++}
++
++// Scales every rendered sample by 1 +- 2e-6 taken from a sequence fixed by the
++// --fingerprint seed: the same profile always renders the same result, other
++// seeds give practically continuous different results (the old sample-rate
++// shift gave about five), and silence stays exactly silent.
++void MbApplyAudioNoise(AudioBuffer* buffer) {
++  if (!buffer || !MbAudioNoiseEnabled()) {
++    return;
++  }
++  const std::string seed =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          switches::kFingerprint) +
++      "|mb-audio";
++  const uint64_t base_state =
++      (static_cast<uint64_t>(base::PersistentHash(std::string_view(seed)))
++       << 32) |
++      0x9E3779B9u;
++  for (unsigned c = 0; c < buffer->numberOfChannels(); ++c) {
++    DOMFloat32Array* data = buffer->getChannelData(c).Get();
++    if (!data) {
++      continue;
++    }
++    uint64_t s = base_state ^ (0x9E3779B97F4A7C15ull * (c + 1));
++    for (float& v : data->AsSpan()) {
++      s ^= s >> 12;  // xorshift64*
++      s ^= s << 25;
++      s ^= s >> 27;
++      const double u =
++          static_cast<double>((s * 0x2545F4914F6CDD1Dull) >> 11) /
++          9007199254740992.0;  // [0, 1)
++      v = static_cast<float>(v * (1.0 + (u - 0.5) * 4e-6));
++    }
++  }
++}
++
++}  // namespace
++
+ OfflineAudioContext::~OfflineAudioContext() {
+ #if DEBUG_AUDIONODE_REFERENCES
+   fprintf(stderr, "[%16p]: OfflineAudioContext::~OfflineAudioContext()\n",
+@@ -466,6 +513,7 @@ void OfflineAudioContext::FireCompletionEvent() {
+     if (!rendered_buffer) {
+       return;
+     }
++    MbApplyAudioNoise(rendered_buffer);
+ 
+     // Call the offline rendering completion event listener and resolve the
+     // promise too.
