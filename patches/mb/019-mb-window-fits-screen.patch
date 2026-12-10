@@ -1,0 +1,89 @@
+diff --git a/ui/views/win/hwnd_message_handler.cc b/ui/views/win/hwnd_message_handler.cc
+--- a/ui/views/win/hwnd_message_handler.cc
++++ b/ui/views/win/hwnd_message_handler.cc
+@@ -25,6 +25,8 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/notimplemented.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/string_util_win.h"
+ #include "base/strings/stringprintf.h"
+@@ -37,6 +39,7 @@
+ #include "base/win/scoped_gdi_object.h"
+ #include "base/win/win_util.h"
+ #include "base/win/windows_version.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "services/tracing/public/cpp/perfetto/macros.h"
+ #include "third_party/perfetto/protos/perfetto/trace/track_event/chrome_window_handle_event_info.pbzero.h"
+ #include "third_party/skia/include/core/SkPath.h"
+@@ -2075,6 +2078,36 @@
+   CheckAndHandleBackgroundFullscreenOnMonitor(hwnd());
+ }
+ 
++// mb: the screen pages are told about (--mb-screen "w,h[,avail_w,avail_h
++// [,avail_left,avail_top]]", DIPs) on a desktop profile. False when absent,
++// malformed, or a phone/tablet profile (its window holds a scaled viewport).
++static bool MbFakeScreen(gfx::Size* screen, gfx::Size* avail) {
++  if (!mb_switches::Has(mb_switches::kScreen)) {
++    return false;
++  }
++  const std::string platform = mb_switches::Ascii("fingerprint-platform");
++  if (platform == "android" || platform == "ios") {
++    return false;
++  }
++  std::vector<int> v;
++  for (const std::string& part :
++       base::SplitString(mb_switches::Ascii(mb_switches::kScreen), ",",
++                         base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL)) {
++    int n = 0;
++    if (!base::StringToInt(part, &n)) {
++      return false;
++    }
++    v.push_back(n);
++  }
++  if (v.size() < 2 || v[0] <= 0 || v[1] <= 0) {
++    return false;
++  }
++  *screen = gfx::Size(v[0], v[1]);
++  *avail = (v.size() >= 4 && v[2] > 0 && v[3] > 0) ? gfx::Size(v[2], v[3])
++                                                    : *screen;
++  return true;
++}
++
+ void HWNDMessageHandler::OnGetMinMaxInfo(MINMAXINFO* minmax_info) {
+   gfx::Size min_window_size;
+   gfx::Size max_window_size;
+@@ -2111,6 +2144,31 @@
+     minmax_info->ptMaxTrackSize.x = max_window_size.width();
+     minmax_info->ptMaxTrackSize.y = max_window_size.height();
+   }
++  // mb: never larger than the fake screen, whether resized, maximized or
++  // moved by another program (DefWindowProc applies these limits to
++  // SetWindowPos too). Maximized fills the fake work area and keeps the usual
++  // off-screen resize border, as on a real monitor of that size.
++  gfx::Size mb_screen, mb_avail;
++  if (MbFakeScreen(&mb_screen, &mb_avail)) {
++    const gfx::Size screen_px = delegate_->DIPToScreenSize(mb_screen);
++    const gfx::Size avail_px = delegate_->DIPToScreenSize(mb_avail);
++    const LONG border_x = std::max<LONG>(0, -minmax_info->ptMaxPosition.x);
++    const LONG border_y = std::max<LONG>(0, -minmax_info->ptMaxPosition.y);
++    minmax_info->ptMaxSize.x = std::min<LONG>(
++        minmax_info->ptMaxSize.x, avail_px.width() + 2 * border_x);
++    minmax_info->ptMaxSize.y = std::min<LONG>(
++        minmax_info->ptMaxSize.y, avail_px.height() + 2 * border_y);
++    minmax_info->ptMaxTrackSize.x = std::max<LONG>(
++        minmax_info->ptMinTrackSize.x,
++        std::min<LONG>(minmax_info->ptMaxTrackSize.x,
++                       std::max<LONG>(screen_px.width(),
++                                      minmax_info->ptMaxSize.x)));
++    minmax_info->ptMaxTrackSize.y = std::max<LONG>(
++        minmax_info->ptMinTrackSize.y,
++        std::min<LONG>(minmax_info->ptMaxTrackSize.y,
++                       std::max<LONG>(screen_px.height(),
++                                      minmax_info->ptMaxSize.y)));
++  }
+   SetMsgHandled(FALSE);
+ }
+ 

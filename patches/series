@@ -39,3 +39,5 @@ mb/014-mb-no-touch.patch
 mb/015-mb-device-memory-header.patch
 mb/016-mb-client-rects-grid.patch
 mb/017-mb-canvas-put-roundtrip.patch
+mb/018-mb-font-alias.patch
+mb/019-mb-window-fits-screen.patch

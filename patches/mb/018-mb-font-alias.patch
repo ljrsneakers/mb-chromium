@@ -1,0 +1,62 @@
+diff --git a/third_party/blink/renderer/platform/fonts/font_cache.cc b/third_party/blink/renderer/platform/fonts/font_cache.cc
+--- a/third_party/blink/renderer/platform/fonts/font_cache.cc
++++ b/third_party/blink/renderer/platform/fonts/font_cache.cc
+@@ -31,6 +31,7 @@
+ 
+ #include <algorithm>
+ #include <limits>
++#include <map>
+ #include <memory>
+ #include <set>
+ #include <vector>
+@@ -289,6 +290,24 @@
+   return false;
+ }
+ 
++// mb: a --mb-fonts row with a second column ("Menlo\tConsolas") makes that
++// family exist, drawn with the installed font in the second column: a spoofed
++// system's own fonts are then found on this machine. Families only, not
++// local() unique names.
++static const std::string* MbFontAlias(const std::string& family) {
++  static const std::map<std::string, std::string>* const aliases = [] {
++    auto* map = new std::map<std::string, std::string>();
++    for (const auto& row : mb_switches::Table(mb_switches::kFonts)) {
++      if (row.size() >= 2 && !row[0].empty() && !row[1].empty()) {
++        map->emplace(MbFontKey(row[0]), row[1]);
++      }
++    }
++    return map;
++  }();
++  const auto it = aliases->find(MbFontKey(family));
++  return it == aliases->end() ? nullptr : &it->second;
++}
++
+ 
+ const FontPlatformData* FontCache::GetFontPlatformData(
+     const FontDescription& font_description,
+@@ -313,11 +332,20 @@
+   if (command_line->HasSwitch(mb_switches::kFonts) &&
+       creation_params.CreationType() == kCreateFontByFamily &&
+       alternate_font_name != AlternateFontName::kLastResort) {
+-    if (g_mb_system_fallback_depth == 0 &&
+-        !MbFontAllowed(
+-            creation_params.Family().Utf8(),
+-            alternate_font_name == AlternateFontName::kLocalUniqueFace)) {
+-      return nullptr;
++    if (g_mb_system_fallback_depth == 0) {
++      const std::string family = creation_params.Family().Utf8();
++      const bool unique_name =
++          alternate_font_name == AlternateFontName::kLocalUniqueFace;
++      if (!unique_name) {
++        if (const std::string* alias = MbFontAlias(family)) {
++          FontFaceCreationParams substitute(AtomicString(alias->c_str()));
++          return font_platform_data_cache_.GetOrCreateFontPlatformData(
++              this, font_description, substitute, alternate_font_name);
++        }
++      }
++      if (!MbFontAllowed(family, unique_name)) {
++        return nullptr;
++      }
+     }
+     return font_platform_data_cache_.GetOrCreateFontPlatformData(
+         this, font_description, creation_params, alternate_font_name);
