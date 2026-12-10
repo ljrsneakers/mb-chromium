@@ -41,3 +41,4 @@ mb/016-mb-client-rects-grid.patch
 mb/017-mb-canvas-put-roundtrip.patch
 mb/018-mb-font-alias.patch
 mb/019-mb-window-fits-screen.patch
+mb/020-mb-canvas-noise-by-position.patch

@@ -1,0 +1,306 @@
+diff --git a/third_party/blink/renderer/platform/graphics/static_bitmap_image.h b/third_party/blink/renderer/platform/graphics/static_bitmap_image.h
+--- a/third_party/blink/renderer/platform/graphics/static_bitmap_image.h
++++ b/third_party/blink/renderer/platform/graphics/static_bitmap_image.h
+@@ -21,6 +21,8 @@
+ }
+ }  // namespace gpu
+ 
++class SkPixmap;
++
+ namespace blink {
+ 
+ class PLATFORM_EXPORT StaticBitmapImage : public Image {
+@@ -38,6 +40,14 @@
+ 
+   static void ShuffleSubchannelColorData(const void *addr, const SkImageInfo& info, int srcX, int srcY);
+ 
++  // mb: canvas image noise that depends only on canvas positions; see the
++  // .cc. |out| is the area read, its (0, 0) at canvas (origin_x, origin_y);
++  // |around| is the same area plus one more column and row.
++  static void MbCanvasNoise(const SkPixmap& out,
++                            const SkPixmap& around,
++                            int origin_x,
++                            int origin_y);
++
+   bool IsStaticBitmapImage() const override { return true; }
+ 
+   // Methods overridden by all sub-classes
+diff --git a/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc b/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc
+--- a/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc
++++ b/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc
+@@ -4,7 +4,9 @@
+ 
+ #include "third_party/blink/renderer/platform/graphics/static_bitmap_image.h"
+ 
++#include <algorithm>
+ #include <unordered_set>
++#include <utility>
+ #include <vector>
+ #include "base/command_line.h"
+ #include "base/rand_util.h"
+@@ -22,6 +24,7 @@
+ #include "third_party/skia/include/core/SkCanvas.h"
+ #include "third_party/skia/include/core/SkImage.h"
+ #include "third_party/skia/include/core/SkPaint.h"
++#include "third_party/skia/include/core/SkPixmap.h"
+ #include "third_party/skia/include/core/SkSurface.h"
+ #include "third_party/skia/src/core/SkColorData.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+@@ -414,4 +417,84 @@
+ #undef writable_addr
+ #undef shuffleComponent
+ 
++namespace {
++
++// mb: splitmix64 finaliser.
++uint64_t MbMix(uint64_t z) {
++  z += 0x9e3779b97f4a7c15ull;
++  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
++  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
++  return z ^ (z >> 31);
++}
++
++}  // namespace
++
++// mb: the noise above picks pixels relative to the rectangle being read, so
++// reading the same canvas whole, pixel by pixel or from another corner gives
++// different values -- a page can compare the reads (an untouched Chrome only
++// differs by its own readback rounding). Here whether and how a pixel changes
++// depends only on the seed, its canvas position and the canvas pixels: edge
++// pixels (different from the right or lower neighbour, outside the canvas
++// counting as transparent black) that are not pure black / white, about one
++// in 32 picked by the seed, get the lowest bit of R, G and B from the seed.
++// Flat areas stay flat. Only 8-bit RGBA / BGRA.
++void StaticBitmapImage::MbCanvasNoise(const SkPixmap& out,
++                                      const SkPixmap& around,
++                                      int origin_x,
++                                      int origin_y) {
++  const SkColorType type = out.colorType();
++  if ((type != kRGBA_8888_SkColorType && type != kBGRA_8888_SkColorType) ||
++      around.colorType() != type || !out.addr() || !around.addr() ||
++      out.width() <= 0 || out.height() <= 0) {
++    return;
++  }
++  const uint64_t seed = std::hash<std::string>{}(
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          switches::kFingerprint));
++  const int shifts[3] = {type == kRGBA_8888_SkColorType ? 0 : 16, 8,
++                         type == kRGBA_8888_SkColorType ? 16 : 0};  // R, G, B
++  const bool premul = out.alphaType() == kPremul_SkAlphaType;
++  const int w = std::min(out.width(), around.width());
++  const int h = std::min(out.height(), around.height());
++  auto at = [&around](int x, int y) -> uint32_t {
++    return (x < around.width() && y < around.height()) ? *around.addr32(x, y)
++                                                        : 0u;
++  };
++  // Decide from the unchanged pixels first: |out| may be |around|.
++  std::vector<std::pair<int, uint64_t>> picked;
++  for (int y = 0; y < h; ++y) {
++    for (int x = 0; x < w; ++x) {
++      const uint32_t c = at(x, y);
++      const uint32_t rgb = c & 0x00ffffffu;
++      if (rgb == 0 || rgb == 0x00ffffffu ||
++          (c == at(x + 1, y) && c == at(x, y + 1))) {
++        continue;
++      }
++      const uint64_t pos =
++          (static_cast<uint64_t>(static_cast<uint32_t>(
++               static_cast<int64_t>(origin_x) + x))
++           << 32) |
++          static_cast<uint32_t>(static_cast<int64_t>(origin_y) + y);
++      const uint64_t hash = MbMix(seed ^ MbMix(pos));
++      if ((hash & 31) == 0) {
++        picked.emplace_back(y * w + x, hash);
++      }
++    }
++  }
++  for (const auto& [index, hash] : picked) {
++    uint32_t* pixel = out.writable_addr32(index % w, index / w);
++    const uint32_t alpha = *pixel >> 24;
++    uint32_t value = *pixel;
++    for (int i = 0; i < 3; ++i) {
++      const uint32_t channel = ((value >> shifts[i]) & 0xfeu) |
++                               static_cast<uint32_t>((hash >> (8 + i)) & 1u);
++      if (premul && channel > alpha) {
++        continue;
++      }
++      value = (value & ~(0xffu << shifts[i])) | (channel << shifts[i]);
++    }
++    *pixel = value;
++  }
++}
++
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -549,7 +549,21 @@
+           image_data_pixmap.colorType() == kRGBA_8888_SkColorType &&
+           before.tryAllocPixels(image_data_pixmap.info()) &&
+           before.writePixels(image_data_pixmap, 0, 0);
+-      StaticBitmapImage::ShuffleSubchannelColorData(image_data_pixmap.addr(), image_data_pixmap.info(), sx, sy);
++      // mb: noise from canvas positions, the same for every read of this
++      // canvas; the edge test needs one more column and row.
++      SkBitmap around;
++      if (base::CheckAdd(sw, 1).IsValid<int>() &&
++          base::CheckAdd(sh, 1).IsValid<int>() &&
++          around.tryAllocPixels(
++              image_data_pixmap.info().makeWH(sw + 1, sh + 1))) {
++        around.eraseColor(SkColors::kTransparent);
++        if (snapshot->PaintImageForCurrentFrame().readPixels(
++                around.info(), around.getPixels(), around.rowBytes(), sx,
++                sy)) {
++          StaticBitmapImage::MbCanvasNoise(image_data_pixmap, around.pixmap(),
++                                           sx, sy);
++        }
++      }
+       if (keep_puts) {
+         MbRestorePutPixels(image_data_pixmap, before, sx, sy);
+       }
+diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+--- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
++++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
+@@ -41,6 +41,7 @@
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+ #include "third_party/blink/renderer/platform/wtf/text/base64.h"
+ #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
++#include "third_party/skia/include/core/SkBitmap.h"
+ #include "third_party/skia/include/core/SkImage.h"
+ #include "third_party/skia/include/core/SkSurface.h"
+ #include "ui/gfx/skia_span_util.h"
+@@ -139,7 +140,15 @@
+       (!command_line->HasSwitch(switches::kDisableSpoofing) ||
+        command_line->GetSwitchValueASCII(switches::kDisableSpoofing).find("canvas") == std::string::npos)) {
+     // shuffle subchannel color data within the pixmap
+-    StaticBitmapImage::ShuffleSubchannelColorData(pixmap_.writable_addr(), pixmap_.info(), 0, 0);
++    // mb: the whole canvas, so the same noise as getImageData of any part
++    // of it. Noise a copy: |pixmap_| can be the canvas snapshot's own pixels.
++    SkBitmap noised;
++    if (noised.tryAllocPixels(pixmap_.info()) &&
++        noised.writePixels(pixmap_, 0, 0)) {
++      StaticBitmapImage::MbCanvasNoise(noised.pixmap(), noised.pixmap(), 0, 0);
++      return ImageEncoder::Encode(encoded_image, noised.pixmap(), mime_type,
++                                  quality);
++    }
+   }
+   return ImageEncoder::Encode(encoded_image, pixmap_, mime_type, quality);
+ }
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -25,8 +25,13 @@
+ 
+ #include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"
+ 
++#include <algorithm>
++#include <cstring>
+ #include <memory>
+ #include <utility>
++#include <vector>
++
++#include "third_party/skia/include/core/SkPixmap.h"
+ 
+ #include "base/bit_cast.h"
+ #include "base/byte_size.h"
+@@ -276,6 +281,54 @@
+   return holder_persistent->Value();
+ }
+ 
++// mb: readPixels noise from canvas positions (StaticBitmapImage::
++// MbCanvasNoise), the same whichever part is read. For the drawing buffer the
++// rows are turned top-down with canvas positions, so pixels change as in
++// toDataURL / drawImage + getImageData of the same canvas. The edge test needs
++// the column to the right and the row below on the canvas (GL row y - 1), read
++// again; rows are |alignment|-padded like the caller's (no row length / skip).
++void MbReadPixelsNoise(gpu::gles2::GLES2Interface* gl,
++                       GLint x,
++                       GLint y,
++                       GLsizei width,
++                       GLsizei height,
++                       GLint alignment,
++                       uint8_t* data,
++                       int canvas_height,
++                       bool premul) {
++  const size_t align = alignment > 0 ? alignment : 4;
++  auto stride = [align](GLsizei w) {
++    return (static_cast<size_t>(w) * 4 + align - 1) / align * align;
++  };
++  const size_t out_stride = stride(width), around_stride = stride(width + 1);
++  const bool flip = canvas_height > 0;
++  std::vector<uint8_t> around(around_stride * (height + 1), 0);
++  gl->ReadPixels(x, flip ? y - 1 : y, width + 1, height + 1, GL_RGBA,
++                 GL_UNSIGNED_BYTE, around.data());
++  const size_t row = static_cast<size_t>(width) * 4;
++  const size_t around_row = static_cast<size_t>(width + 1) * 4;
++  std::vector<uint8_t> top_out(row * height), top_around(around_row * (height + 1));
++  for (GLsizei j = 0; j < height; ++j) {
++    UNSAFE_TODO(memcpy(&top_out[row * j],
++                       data + out_stride * (flip ? height - 1 - j : j), row));
++  }
++  for (GLsizei j = 0; j <= height; ++j) {
++    std::copy_n(around.begin() + around_stride * (flip ? height - j : j),
++                around_row, top_around.begin() + around_row * j);
++  }
++  const SkImageInfo info =
++      SkImageInfo::Make(width, height, kRGBA_8888_SkColorType,
++                        premul ? kPremul_SkAlphaType : kUnpremul_SkAlphaType);
++  StaticBitmapImage::MbCanvasNoise(
++      SkPixmap(info, top_out.data(), row),
++      SkPixmap(info.makeWH(width + 1, height + 1), top_around.data(), around_row),
++      x, flip ? canvas_height - (y + height) : y);
++  for (GLsizei j = 0; j < height; ++j) {
++    UNSAFE_TODO(memcpy(data + out_stride * (flip ? height - 1 - j : j),
++                       &top_out[row * j], row));
++  }
++}
++
+ }  // namespace
+ 
+ ScopedRGBEmulationColorMask::ScopedRGBEmulationColorMask(
+@@ -5223,8 +5276,20 @@
+ 
+       SkImageInfo image_info = SkImageInfo::Make(width, height, color_type, alpha_type);
+ 
+-      // 调用指纹保护函数修改已读取的像素数据
+-      StaticBitmapImage::ShuffleSubchannelColorData(data, image_info, 0, 0);
++      const WebGLImageConversion::PixelStoreParams pack =
++          GetPackPixelStoreParams();
++      if (format == GL_RGBA && type == GL_UNSIGNED_BYTE && data && width > 0 &&
++          height > 0 && width < 16384 && height < 16384 &&
++          pack.row_length == 0 && pack.skip_pixels == 0 &&
++          pack.skip_rows == 0) {
++        MbReadPixelsNoise(
++            ContextGL(), x, y, width, height, pack.alignment, data,
++            framebuffer ? 0 : GetDrawingBuffer()->Size().height(),
++            !framebuffer && CreationAttributes().premultiplied_alpha);
++      } else {
++        // 调用指纹保护函数修改已读取的像素数据
++        StaticBitmapImage::ShuffleSubchannelColorData(data, image_info, 0, 0);
++      }
+     }
+   }
+ }
+diff --git a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+--- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
++++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+@@ -47,6 +47,7 @@
+ #include "base/trace_event/trace_event.h"
+ #include "base/trace_event/typed_macros.h"
+ #include "components/ungoogled/ungoogled_switches.h"
++#include "third_party/skia/include/core/SkPixmap.h"
+ #include "build/build_config.h"
+ #include "cc/layers/texture_layer.h"
+ #include "services/metrics/public/cpp/ukm_recorder.h"
+@@ -1336,8 +1337,10 @@
+         if (original_paint_image.readPixels(image_info, pixel_buffer.data(), row_bytes, 0, 0)) {
+ 
+           // 对副本应用指纹保护修改（不影响原始数据）
+-          StaticBitmapImage::ShuffleSubchannelColorData(
+-              pixel_buffer.data(), image_info, 0, 0);
++          // mb: the whole canvas, so the same noise as getImageData of
++          // any part of it.
++          const SkPixmap noised(image_info, pixel_buffer.data(), row_bytes);
++          StaticBitmapImage::MbCanvasNoise(noised, noised, 0, 0);
+ 
+           // 用修改后的像素数据创建完全新的图像对象
+           sk_sp<SkData> modified_data = SkData::MakeWithCopy(pixel_buffer.data(), buffer_size);
