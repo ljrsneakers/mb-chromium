@@ -44,3 +44,4 @@ mb/019-mb-window-fits-screen.patch
 mb/020-mb-canvas-noise-by-position.patch
 mb/021-mb-window-maximize-work-area.patch
 mb/022-mb-canvas-noise-stable.patch
+mb/023-mb-canvas-noise-keep-fills.patch

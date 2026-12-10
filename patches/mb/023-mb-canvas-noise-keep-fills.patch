@@ -1,0 +1,211 @@
+diff --git a/third_party/blink/renderer/platform/graphics/static_bitmap_image.h b/third_party/blink/renderer/platform/graphics/static_bitmap_image.h
+--- a/third_party/blink/renderer/platform/graphics/static_bitmap_image.h	2026-12-11 02:21:17.377828500 +0800
++++ b/third_party/blink/renderer/platform/graphics/static_bitmap_image.h	2026-12-11 02:21:17.380122500 +0800
+@@ -42,11 +42,13 @@
+ 
+   // mb: canvas image noise that depends only on canvas positions; see the
+   // .cc. |out| is the area read, its (0, 0) at canvas (origin_x, origin_y);
+-  // |around| is the same area plus one more column and row.
++  // |around| is the same area with |border| more pixels on every side (with
++  // 0, the whole canvas: outside it counts as transparent).
+   static void MbCanvasNoise(const SkPixmap& out,
+                             const SkPixmap& around,
+                             int origin_x,
+-                            int origin_y);
++                            int origin_y,
++                            int border = 0);
+ 
+   bool IsStaticBitmapImage() const override { return true; }
+ 
+diff --git a/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc b/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc
+--- a/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc	2026-12-11 02:21:17.458893700 +0800
++++ b/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc	2026-12-11 02:21:17.459891500 +0800
+@@ -433,18 +433,22 @@
+ // reading the same canvas whole, pixel by pixel or from another corner gives
+ // different values -- a page can compare the reads (an untouched Chrome only
+ // differs by its own readback rounding). Here whether and how a pixel changes
+-// depends only on the seed, its canvas position and the canvas pixels: edge
+-// pixels (different from the right or lower neighbour, outside the canvas
+-// counting as transparent black) that are not pure black / white, about one
+-// in 32 picked by the seed, get the lowest bit of R, G and B from the seed.
+-// Flat areas stay flat. Only 8-bit RGBA / BGRA. The tests look past that
+-// lowest bit, so pixels that already carry the noise (a canvas drawn from
+-// toDataURL or drawImage of a noised canvas) pick the same pixels again and
+-// come out unchanged.
++// depends only on the seed, its canvas position and the canvas pixels:
++// pixels unlike all four neighbours (outside the canvas counting as
++// transparent black) -- antialiased edges of text and curves, gradients --
++// that are not pure black / white and not alone on a transparent background,
++// about one in 32 picked by the seed, get the lowest bit of R, G and B from
++// the seed. Filled shapes keep their exact colour to the last pixel: pages
++// draw colour squares, export them, draw them back and check each square
++// block by block. Only 8-bit RGBA / BGRA. The tests look past that lowest
++// bit, so pixels that already carry the noise (a canvas drawn from toDataURL
++// or drawImage of a noised canvas) pick the same pixels again and come out
++// unchanged.
+ void StaticBitmapImage::MbCanvasNoise(const SkPixmap& out,
+                                       const SkPixmap& around,
+                                       int origin_x,
+-                                      int origin_y) {
++                                      int origin_y,
++                                      int border) {
+   const SkColorType type = out.colorType();
+   if ((type != kRGBA_8888_SkColorType && type != kBGRA_8888_SkColorType) ||
+       around.colorType() != type || !out.addr() || !around.addr() ||
+@@ -457,12 +461,17 @@
+   const int shifts[3] = {type == kRGBA_8888_SkColorType ? 0 : 16, 8,
+                          type == kRGBA_8888_SkColorType ? 16 : 0};  // R, G, B
+   const bool premul = out.alphaType() == kPremul_SkAlphaType;
+-  const int w = std::min(out.width(), around.width());
+-  const int h = std::min(out.height(), around.height());
++  if (border < 0) {
++    return;
++  }
++  const int w = std::min(out.width(), around.width() - 2 * border);
++  const int h = std::min(out.height(), around.height() - 2 * border);
+   // Alpha whole, R, G and B without their lowest bit.
+   static constexpr uint32_t kMbKeep = 0xfffefefeu;
+-  auto at = [&around](int x, int y) -> uint32_t {
+-    return (x < around.width() && y < around.height())
++  auto at = [&around, border](int x, int y) -> uint32_t {
++    x += border;
++    y += border;
++    return (x >= 0 && y >= 0 && x < around.width() && y < around.height())
+                ? (*around.addr32(x, y) & kMbKeep)
+                : 0u;
+   };
+@@ -472,8 +481,13 @@
+     for (int x = 0; x < w; ++x) {
+       const uint32_t c = at(x, y);
+       const uint32_t rgb = c & 0x00ffffffu;
+-      if (rgb == 0 || rgb == (0x00ffffffu & kMbKeep) ||
+-          (c == at(x + 1, y) && c == at(x, y + 1))) {
++      if (rgb == 0 || rgb == (0x00ffffffu & kMbKeep)) {
++        continue;
++      }
++      const uint32_t left = at(x - 1, y), right = at(x + 1, y);
++      const uint32_t up = at(x, y - 1), down = at(x, y + 1);
++      if (c == left || c == right || c == up || c == down ||
++          ((left | right | up | down) >> 24) == 0) {
+         continue;
+       }
+       const uint64_t pos =
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc	2026-12-11 02:21:17.544497800 +0800
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc	2026-12-11 02:21:17.545525900 +0800
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h"
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -550,18 +551,37 @@
+           before.tryAllocPixels(image_data_pixmap.info()) &&
+           before.writePixels(image_data_pixmap, 0, 0);
+       // mb: noise from canvas positions, the same for every read of this
+-      // canvas; the edge test needs one more column and row.
++      // canvas; the neighbour tests need one more pixel on every side. Only
++      // the part inside the canvas is read, the rest stays transparent.
+       SkBitmap around;
+-      if (base::CheckAdd(sw, 1).IsValid<int>() &&
+-          base::CheckAdd(sh, 1).IsValid<int>() &&
++      const SkImageInfo canvas_info =
++          snapshot->PaintImageForCurrentFrame().GetSkImageInfo();
++      if (base::CheckAdd(sw, 2).IsValid<int>() &&
++          base::CheckAdd(sh, 2).IsValid<int>() &&
++          base::CheckSub(sx, 1).IsValid<int>() &&
++          base::CheckSub(sy, 1).IsValid<int>() &&
+           around.tryAllocPixels(
+-              image_data_pixmap.info().makeWH(sw + 1, sh + 1))) {
++              image_data_pixmap.info().makeWH(sw + 2, sh + 2))) {
+         around.eraseColor(SkColors::kTransparent);
+-        if (snapshot->PaintImageForCurrentFrame().readPixels(
+-                around.info(), around.getPixels(), around.rowBytes(), sx,
+-                sy)) {
++        const int64_t left = int64_t{sx} - 1, top = int64_t{sy} - 1;
++        const int64_t x0 = std::max<int64_t>(left, 0);
++        const int64_t y0 = std::max<int64_t>(top, 0);
++        const int64_t x1 =
++            std::min<int64_t>(int64_t{sx} + sw + 1, canvas_info.width());
++        const int64_t y1 =
++            std::min<int64_t>(int64_t{sy} + sh + 1, canvas_info.height());
++        SkPixmap part;
++        if (x0 < x1 && y0 < y1 &&
++            around.pixmap().extractSubset(
++                &part, SkIRect::MakeXYWH(static_cast<int>(x0 - left),
++                                         static_cast<int>(y0 - top),
++                                         static_cast<int>(x1 - x0),
++                                         static_cast<int>(y1 - y0))) &&
++            snapshot->PaintImageForCurrentFrame().readPixels(
++                part.info(), part.writable_addr(), part.rowBytes(),
++                static_cast<int>(x0), static_cast<int>(y0))) {
+           StaticBitmapImage::MbCanvasNoise(image_data_pixmap, around.pixmap(),
+-                                           sx, sy);
++                                           sx, sy, /*border=*/1);
+         }
+       }
+       if (keep_puts) {
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc	2026-12-11 02:21:17.622921000 +0800
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc	2026-12-11 02:21:17.624428300 +0800
+@@ -284,9 +284,9 @@
+ // mb: readPixels noise from canvas positions (StaticBitmapImage::
+ // MbCanvasNoise), the same whichever part is read. For the drawing buffer the
+ // rows are turned top-down with canvas positions, so pixels change as in
+-// toDataURL / drawImage + getImageData of the same canvas. The edge test needs
+-// the column to the right and the row below on the canvas (GL row y - 1), read
+-// again; rows are |alignment|-padded like the caller's (no row length / skip).
++// toDataURL / drawImage + getImageData of the same canvas. The neighbour tests
++// need one more pixel on every side, read again; rows are |alignment|-padded
++// like the caller's (no row length / skip).
+ void MbReadPixelsNoise(gpu::gles2::GLES2Interface* gl,
+                        GLint x,
+                        GLint y,
+@@ -296,24 +296,27 @@
+                        uint8_t* data,
+                        int canvas_height,
+                        bool premul) {
++  if (x < -(1 << 28) || x > (1 << 28) || y < -(1 << 28) || y > (1 << 28)) {
++    return;  // far outside any canvas: nothing there to noise
++  }
+   const size_t align = alignment > 0 ? alignment : 4;
+   auto stride = [align](GLsizei w) {
+     return (static_cast<size_t>(w) * 4 + align - 1) / align * align;
+   };
+-  const size_t out_stride = stride(width), around_stride = stride(width + 1);
++  const size_t out_stride = stride(width), around_stride = stride(width + 2);
+   const bool flip = canvas_height > 0;
+-  std::vector<uint8_t> around(around_stride * (height + 1), 0);
+-  gl->ReadPixels(x, flip ? y - 1 : y, width + 1, height + 1, GL_RGBA,
++  std::vector<uint8_t> around(around_stride * (height + 2), 0);
++  gl->ReadPixels(x - 1, y - 1, width + 2, height + 2, GL_RGBA,
+                  GL_UNSIGNED_BYTE, around.data());
+   const size_t row = static_cast<size_t>(width) * 4;
+-  const size_t around_row = static_cast<size_t>(width + 1) * 4;
+-  std::vector<uint8_t> top_out(row * height), top_around(around_row * (height + 1));
++  const size_t around_row = static_cast<size_t>(width + 2) * 4;
++  std::vector<uint8_t> top_out(row * height), top_around(around_row * (height + 2));
+   for (GLsizei j = 0; j < height; ++j) {
+     UNSAFE_TODO(memcpy(&top_out[row * j],
+                        data + out_stride * (flip ? height - 1 - j : j), row));
+   }
+-  for (GLsizei j = 0; j <= height; ++j) {
+-    std::copy_n(around.begin() + around_stride * (flip ? height - j : j),
++  for (GLsizei j = 0; j < height + 2; ++j) {
++    std::copy_n(around.begin() + around_stride * (flip ? height + 1 - j : j),
+                 around_row, top_around.begin() + around_row * j);
+   }
+   const SkImageInfo info =
+@@ -321,8 +324,8 @@
+                         premul ? kPremul_SkAlphaType : kUnpremul_SkAlphaType);
+   StaticBitmapImage::MbCanvasNoise(
+       SkPixmap(info, top_out.data(), row),
+-      SkPixmap(info.makeWH(width + 1, height + 1), top_around.data(), around_row),
+-      x, flip ? canvas_height - (y + height) : y);
++      SkPixmap(info.makeWH(width + 2, height + 2), top_around.data(), around_row),
++      x, flip ? canvas_height - (y + height) : y, /*border=*/1);
+   for (GLsizei j = 0; j < height; ++j) {
+     UNSAFE_TODO(memcpy(data + out_stride * (flip ? height - 1 - j : j),
+                        &top_out[row * j], row));
