@@ -1,0 +1,39 @@
+diff --git a/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc b/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc
+--- a/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc	2026-12-11 01:47:39.470904300 +0800
++++ b/third_party/blink/renderer/platform/graphics/static_bitmap_image.cc	2026-12-11 01:47:39.471903900 +0800
+@@ -437,7 +437,10 @@
+ // pixels (different from the right or lower neighbour, outside the canvas
+ // counting as transparent black) that are not pure black / white, about one
+ // in 32 picked by the seed, get the lowest bit of R, G and B from the seed.
+-// Flat areas stay flat. Only 8-bit RGBA / BGRA.
++// Flat areas stay flat. Only 8-bit RGBA / BGRA. The tests look past that
++// lowest bit, so pixels that already carry the noise (a canvas drawn from
++// toDataURL or drawImage of a noised canvas) pick the same pixels again and
++// come out unchanged.
+ void StaticBitmapImage::MbCanvasNoise(const SkPixmap& out,
+                                       const SkPixmap& around,
+                                       int origin_x,
+@@ -456,9 +459,12 @@
+   const bool premul = out.alphaType() == kPremul_SkAlphaType;
+   const int w = std::min(out.width(), around.width());
+   const int h = std::min(out.height(), around.height());
++  // Alpha whole, R, G and B without their lowest bit.
++  static constexpr uint32_t kMbKeep = 0xfffefefeu;
+   auto at = [&around](int x, int y) -> uint32_t {
+-    return (x < around.width() && y < around.height()) ? *around.addr32(x, y)
+-                                                        : 0u;
++    return (x < around.width() && y < around.height())
++               ? (*around.addr32(x, y) & kMbKeep)
++               : 0u;
+   };
+   // Decide from the unchanged pixels first: |out| may be |around|.
+   std::vector<std::pair<int, uint64_t>> picked;
+@@ -466,7 +472,7 @@
+     for (int x = 0; x < w; ++x) {
+       const uint32_t c = at(x, y);
+       const uint32_t rgb = c & 0x00ffffffu;
+-      if (rgb == 0 || rgb == 0x00ffffffu ||
++      if (rgb == 0 || rgb == (0x00ffffffu & kMbKeep) ||
+           (c == at(x + 1, y) && c == at(x, y + 1))) {
+         continue;
+       }
