@@ -1,0 +1,144 @@
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h
+@@ -33,6 +33,8 @@
+ #include "third_party/blink/renderer/platform/transforms/affine_transform.h"
+ #include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
+ #include "third_party/blink/renderer/platform/wtf/vector.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ 
+ // IWYU pragma: no_include "third_party/blink/renderer/platform/heap/visitor.h"
+@@ -357,6 +359,23 @@
+                     const gfx::Rect& source_rect,
+                     const gfx::Vector2d& dest_offset);
+ 
++  // mb: what recent putImageData() calls wrote (newest last). getImageData()
++  // returns pixels that still hold exactly the written value without the
++  // fingerprint noise, so a put/get round trip is exact as in stock Chrome;
++  // drawn pixels keep the noise.
++  struct MbPut {
++    gfx::Rect rect;   // canvas coordinates
++    SkBitmap pixels;  // kRGBA_8888 / unpremul copy of the written pixels
++  };
++  void MbRememberPut(const SkPixmap& source,
++                     const gfx::Rect& source_rect,
++                     const gfx::Rect& dest_rect);
++  void MbRestorePutPixels(const SkPixmap& noisy,
++                          const SkBitmap& before,
++                          int sx,
++                          int sy) const;
++  Vector<MbPut> mb_puts_;
++
+   void WillUseCurrentFont() const;
+ 
+   int num_readbacks_performed_ = 0;
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -165,6 +165,7 @@
+ 
+ void BaseRenderingContext2D::ResetInternal() {
+   Canvas2DRecorderContext::ResetInternal();
++  mb_puts_.clear();
+ 
+   // If a WebGPU transfer texture exists, we must destroy it immediately. We
+   // can't allow it to continue to exist, as it would be subject to Javascript
+@@ -542,7 +543,16 @@
+     if (read_pixels_successful && command_line->HasSwitch(switches::kFingerprint) &&
+         (!command_line->HasSwitch(switches::kDisableSpoofing) ||
+          command_line->GetSwitchValueASCII(switches::kDisableSpoofing).find("canvas") == std::string::npos)) {
++      SkBitmap before;
++      const bool keep_puts =
++          !mb_puts_.empty() &&
++          image_data_pixmap.colorType() == kRGBA_8888_SkColorType &&
++          before.tryAllocPixels(image_data_pixmap.info()) &&
++          before.writePixels(image_data_pixmap, 0, 0);
+       StaticBitmapImage::ShuffleSubchannelColorData(image_data_pixmap.addr(), image_data_pixmap.info(), sx, sy);
++      if (keep_puts) {
++        MbRestorePutPixels(image_data_pixmap, before, sx, sy);
++      }
+     }
+   }
+ 
+@@ -637,6 +647,7 @@
+     }
+ 
+     PutByteArray(converted_bitmap.pixmap(), source_rect, dest_offset);
++    MbRememberPut(converted_bitmap.pixmap(), source_rect, dest_rect);
+     if (GetPaintCanvas()) {
+       WillDraw(gfx::RectToSkIRect(dest_rect),
+                CanvasPerformanceMonitor::DrawType::kImageData);
+@@ -645,12 +656,71 @@
+   }
+ 
+   PutByteArray(data_pixmap, source_rect, dest_offset);
++  MbRememberPut(data_pixmap, source_rect, dest_rect);
+   if (GetPaintCanvas()) {
+     WillDraw(gfx::RectToSkIRect(dest_rect),
+              CanvasPerformanceMonitor::DrawType::kImageData);
+   }
+ }
+ 
++void BaseRenderingContext2D::MbRememberPut(const SkPixmap& source,
++                                           const gfx::Rect& source_rect,
++                                           const gfx::Rect& dest_rect) {
++  constexpr wtf_size_t kMaxPuts = 4;
++  constexpr int64_t kMaxPixels = 1 << 22;  // 16 MB per copy
++  // Older puts the new one overwrites completely can never match again.
++  for (wtf_size_t i = mb_puts_.size(); i-- > 0;) {
++    if (dest_rect.Contains(mb_puts_[i].rect)) {
++      mb_puts_.EraseAt(i);
++    }
++  }
++  if (dest_rect.IsEmpty() ||
++      static_cast<int64_t>(dest_rect.width()) * dest_rect.height() >
++          kMaxPixels) {
++    return;
++  }
++  SkBitmap copy;
++  SkPixmap subset;
++  if (!copy.tryAllocPixels(SkImageInfo::Make(
++          source_rect.width(), source_rect.height(), kRGBA_8888_SkColorType,
++          kUnpremul_SkAlphaType)) ||
++      !source.extractSubset(&subset, gfx::RectToSkIRect(source_rect)) ||
++      !subset.readPixels(copy.pixmap())) {
++    return;
++  }
++  if (mb_puts_.size() >= kMaxPuts) {
++    mb_puts_.EraseAt(0);
++  }
++  mb_puts_.push_back(MbPut{dest_rect, std::move(copy)});
++}
++
++void BaseRenderingContext2D::MbRestorePutPixels(const SkPixmap& noisy,
++                                                const SkBitmap& before,
++                                                int sx,
++                                                int sy) const {
++  for (int y = 0; y < noisy.height(); ++y) {
++    for (int x = 0; x < noisy.width(); ++x) {
++      uint32_t* pixel = noisy.writable_addr32(x, y);
++      const uint32_t original = *before.getAddr32(x, y);
++      if (*pixel == original) {
++        continue;
++      }
++      const gfx::Point p(sx + x, sy + y);
++      for (wtf_size_t i = mb_puts_.size(); i-- > 0;) {
++        const MbPut& put = mb_puts_[i];
++        if (!put.rect.Contains(p)) {
++          continue;
++        }
++        if (*put.pixels.getAddr32(p.x() - put.rect.x(),
++                                  p.y() - put.rect.y()) == original) {
++          *pixel = original;  // still exactly what putImageData() wrote
++        }
++        break;
++      }
++    }
++  }
++}
++
+ void BaseRenderingContext2D::PutByteArray(const SkPixmap& source,
+                                           const gfx::Rect& source_rect,
+                                           const gfx::Vector2d& dest_offset) {

@@ -35,3 +35,7 @@ mb/010-mb-netinfo.patch
 mb/011-mb-screen.patch
 mb/012-mb-audio-noise.patch
 mb/013-mb-no-fake-shadowroot.patch
+mb/014-mb-no-touch.patch
+mb/015-mb-device-memory-header.patch
+mb/016-mb-client-rects-grid.patch
+mb/017-mb-canvas-put-roundtrip.patch

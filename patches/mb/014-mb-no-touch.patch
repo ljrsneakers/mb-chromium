@@ -1,0 +1,33 @@
+diff --git a/third_party/blink/renderer/core/exported/web_view_impl.cc b/third_party/blink/renderer/core/exported/web_view_impl.cc
+index 5a1c0e1..8d2f4b7 100644
+--- a/third_party/blink/renderer/core/exported/web_view_impl.cc
++++ b/third_party/blink/renderer/core/exported/web_view_impl.cc
+@@ -42,6 +42,7 @@
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+ #include "cc/layers/picture_layer.h"
++#include "components/ungoogled/mb_switches.h"
+ #include "components/viz/common/features.h"
+ #include "media/base/media_switches.h"
+ #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
+@@ -1668,6 +1669,20 @@ void WebView::ApplyWebPreferences(const web_pref::WebPreferences& prefs,
+   settings->SetPrimaryPointerType(prefs.primary_pointer_type);
+   settings->SetAvailableHoverTypes(prefs.available_hover_types);
+   settings->SetPrimaryHoverType(prefs.primary_hover_type);
++  // --mb-touch=0: the profile is a desktop with a mouse and no touchscreen,
++  // even on touch hardware. Applied after the real values on every
++  // ApplyWebPreferences call, so later preference updates cannot bring the
++  // touchscreen back. Mobile profiles never pass it.
++  if (mb_switches::Ascii(mb_switches::kTouch) == "0") {
++    RuntimeEnabledFeatures::SetTouchEventFeatureDetectionEnabled(false);
++    settings->SetMaxTouchPoints(0);
++    settings->SetAvailablePointerTypes(
++        static_cast<int>(mojom::PointerType::kPointerFineType));
++    settings->SetPrimaryPointerType(mojom::PointerType::kPointerFineType);
++    settings->SetAvailableHoverTypes(
++        static_cast<int>(mojom::HoverType::kHoverHoverType));
++    settings->SetPrimaryHoverType(mojom::HoverType::kHoverHoverType);
++  }
+   settings->SetOutputDeviceUpdateAbilityType(
+       prefs.output_device_update_ability_type);
+   settings->SetBarrelButtonForDragEnabled(prefs.barrel_button_for_drag_enabled);

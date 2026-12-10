@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..a6c2020
 --- /dev/null
 +++ b/components/ungoogled/mb_switches.h
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,173 @@
 +// Copyright 2026 The mb-chromium Authors. All rights reserved.
 +// Use of this source code is governed by a BSD-style license that can be
 +// found in the LICENSE file.
@@ -70,6 +70,12 @@ index 0000000..a6c2020
 +// [,avail_left,avail_top]]" in DIPs. One screen, not extended; the device
 +// scale factor stays real.
 +inline constexpr char kScreen[] = "mb-screen";
++
++// "0": a desktop without a touchscreen, whatever the real hardware has:
++// navigator.maxTouchPoints 0, no touch event APIs ('ontouchstart' in window
++// is false), pointer/any-pointer fine, hover/any-hover hover. Other values
++// are reserved and change nothing.
++inline constexpr char kTouch[] = "mb-touch";
 +
 +inline bool Has(const char* name) {
 +  return base::CommandLine::ForCurrentProcess()->HasSwitch(name);
@@ -183,7 +189,7 @@ index e150c1a..70173dc 100644
  #include "components/ungoogled/ungoogled_switches.h"
  #include "components/viz/common/switches.h"
  #include "components/viz/host/gpu_client.h"
-@@ -3787,6 +3788,15 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
+@@ -3787,6 +3788,16 @@ void RenderProcessHostImpl::PropagateBrowserCommandLineToRenderer(
        switches::kFingerprintPlatformVersion,
        switches::kFingerprintLocation,
        switches::kFingerprintTimezone,
@@ -196,6 +202,7 @@ index e150c1a..70173dc 100644
 +      mb_switches::kNet,
 +      mb_switches::kScreen,
 +      mb_switches::kUaModel,
++      mb_switches::kTouch,
        switches::kForceDeviceScaleFactor,
        switches::kForceDisplayColorProfile,
        switches::kForceHighContrast,

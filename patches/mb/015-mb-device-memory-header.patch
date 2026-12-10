@@ -1,0 +1,38 @@
+diff --git a/third_party/blink/common/device_memory/approximated_device_memory.cc b/third_party/blink/common/device_memory/approximated_device_memory.cc
+index 3c2e7a1..b94d0f6 100644
+--- a/third_party/blink/common/device_memory/approximated_device_memory.cc
++++ b/third_party/blink/common/device_memory/approximated_device_memory.cc
+@@ -4,8 +4,12 @@
+ 
+ #include "third_party/blink/public/common/device_memory/approximated_device_memory.h"
+ 
++#include <cstdint>
++
+ #include "base/check_op.h"
++#include "base/command_line.h"
+ #include "base/feature_list.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/system/sys_info.h"
+ #include "third_party/blink/public/common/features.h"
+ 
+@@ -81,6 +85,20 @@ void ApproximatedDeviceMemory::CalculateAndSetApproximatedDeviceMemory() {
+   } else if (approximated_device_memory_gb_ > kMaxMemory) {
+     approximated_device_memory_gb_ = kMaxMemory;
+   }
++
++  // mb: with --fingerprint, navigator.deviceMemory is {8, 16, 32}[seed % 3]
++  // (fingerprint patch 021). Use the same value here, so the Device-Memory /
++  // Sec-CH-Device-Memory request headers (browser process for navigations,
++  // renderer for subresources) match it instead of the real RAM.
++  const base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  uint64_t seed = 0;
++  if (command_line->HasSwitch("fingerprint") &&
++      base::StringToUint64(command_line->GetSwitchValueASCII("fingerprint"),
++                           &seed)) {
++    static const float kDeviceMemoryValues[] = {8, 16, 32};
++    approximated_device_memory_gb_ =
++        kDeviceMemoryValues[static_cast<uint32_t>(seed) % 3];
++  }
+ }
+ 
+ // static
