@@ -1,0 +1,38 @@
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc	2026-12-11 04:50:29.667369000 +0800
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc	2026-12-11 04:50:29.669370400 +0800
+@@ -552,7 +552,9 @@
+           before.writePixels(image_data_pixmap, 0, 0);
+       // mb: noise from canvas positions, the same for every read of this
+       // canvas; the neighbour tests need one more pixel on every side. Only
+-      // the part inside the canvas is read, the rest stays transparent.
++      // the part inside the canvas is read, the rest stays transparent. It is
++      // read into a buffer of its own and copied in: a GPU canvas reads back
++      // with the minimal row bytes, whatever row bytes are asked for.
+       SkBitmap around;
+       const SkImageInfo canvas_info =
+           snapshot->PaintImageForCurrentFrame().GetSkImageInfo();
+@@ -570,16 +572,15 @@
+             std::min<int64_t>(int64_t{sx} + sw + 1, canvas_info.width());
+         const int64_t y1 =
+             std::min<int64_t>(int64_t{sy} + sh + 1, canvas_info.height());
+-        SkPixmap part;
++        SkBitmap part;
+         if (x0 < x1 && y0 < y1 &&
+-            around.pixmap().extractSubset(
+-                &part, SkIRect::MakeXYWH(static_cast<int>(x0 - left),
+-                                         static_cast<int>(y0 - top),
+-                                         static_cast<int>(x1 - x0),
+-                                         static_cast<int>(y1 - y0))) &&
++            part.tryAllocPixels(around.info().makeWH(
++                static_cast<int>(x1 - x0), static_cast<int>(y1 - y0))) &&
+             snapshot->PaintImageForCurrentFrame().readPixels(
+-                part.info(), part.writable_addr(), part.rowBytes(),
+-                static_cast<int>(x0), static_cast<int>(y0))) {
++                part.info(), part.getPixels(), part.rowBytes(),
++                static_cast<int>(x0), static_cast<int>(y0)) &&
++            around.writePixels(part.pixmap(), static_cast<int>(x0 - left),
++                               static_cast<int>(y0 - top))) {
+           StaticBitmapImage::MbCanvasNoise(image_data_pixmap, around.pixmap(),
+                                            sx, sy, /*border=*/1);
+         }
