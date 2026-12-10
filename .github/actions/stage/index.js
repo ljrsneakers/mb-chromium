@@ -52,8 +52,27 @@ async function run() {
                                 repositoryOwner: owner, repositoryName: repo}};
         }
         const artifactInfo = await artifact.getArtifact(artifactName, options);
-        await artifact.downloadArtifact(artifactInfo.artifact.id,
-            {path: `${ROOT}\\build`, ...options});
+        // mb: a stalled download stream leaves nothing pending, so node used to
+        // exit "successfully" without outputs. Keep a timer alive and retry.
+        const zip = `${ROOT}\\build\\artifacts.zip`;
+        for (let i = 1; ; ++i) {
+            let timer;
+            const timeout = new Promise((_, reject) => {
+                timer = setTimeout(() => reject(new Error('download timed out')), 30 * 60 * 1000);
+            });
+            try {
+                await Promise.race([artifact.downloadArtifact(artifactInfo.artifact.id,
+                    {path: `${ROOT}\\build`, ...options}), timeout]);
+                if (fs.existsSync(zip)) break;
+                throw new Error('artifacts.zip missing after download');
+            } catch (e) {
+                console.error(`Download artifact failed (attempt ${i}): ${e}`);
+                if (i >= 3) throw e;
+                await io.rmRF(zip);
+            } finally {
+                clearTimeout(timer);
+            }
+        }
         await exec.exec('7z', ['x', `${ROOT}\\build\\artifacts.zip`,
             `-o${ROOT}\\build`, '-y']);
         await io.rmRF(`${ROOT}\\build\\artifacts.zip`);
@@ -99,4 +118,13 @@ async function run() {
     }
 }
 
-run().catch(err => core.setFailed(err.message));
+// mb: if the event loop drains before run() settles (a stalled stream), fail
+// loudly instead of ending the step as a success with no 'finished' output.
+let settled = false;
+process.on('beforeExit', () => {
+    if (!settled) {
+        settled = true;
+        core.setFailed('Stage exited before finishing (stalled artifact transfer?). Dispatch again with the same resume_run_id.');
+    }
+});
+run().then(() => { settled = true; }, err => { settled = true; core.setFailed(err.message); });
